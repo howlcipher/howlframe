@@ -186,7 +186,8 @@ See:
 - [Fetch-body bytecode design](docs/reference/fetch_body_bytecode_design.md)
 - [Bytecode reference](docs/reference/bytecode_reference.md)
 - [Bytecode capability notes](docs/reference/bytecode_capability_notes.md)
-- [Improvement backlog](improvements.md)
+- [Canonical project plan](CONTRIBUTING.md#canonical-project-plan)
+- [Historical improvement references](improvements.md)
 - [Bug log](bugs.md)
 
 ## Requirements

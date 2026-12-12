@@ -12,9 +12,34 @@ Before submitting new features, please open an issue describing:
 - What evidence says it is the bottleneck.
 
 ## Process
-1. Check the [issues](https://github.com/howlcipher/howlframe/issues) and [improvements.md](improvements.md) / [bugs.md](bugs.md) backlogs.
+1. Check the [canonical project plan](#canonical-project-plan), [issues](https://github.com/howlcipher/howlframe/issues), and [bug log](bugs.md).
 2. Discuss architectural changes in an issue before writing code.
 3. Submit a Pull Request targeting the `main` branch.
 4. Ensure all tests (`go test ./...`) and validations (`howlframe check`) pass.
 
 Keep PRs focused and coherent. We prefer small, incremental improvements over large sweeping rewrites.
+
+## Canonical project plan
+
+HowlFrame's current project plan is in HowlProject. Contributors with access to
+the private workspace can read its current published snapshot locally. Install
+the HowlProject CLI from an authorized checkout with `pipx install .`, or replace
+`howlproject` below with `python3 /path/to/checkout/howlproject.py`:
+
+```sh
+workspace=/path/to/authorized/howl-workspace
+revision=$(git -C "$workspace" rev-parse --verify refs/howlproject/published)
+howlproject export --workspace "$workspace" --revision "$revision" --project howlframe
+```
+
+If publication advances before export, resolve the ref again. If the workspace
+is unavailable, use the issue or pull request associated with your assignment
+and ask the maintainer for missing planning context before selecting new work.
+
+[improvements.md](improvements.md) preserves numbered historical entries and
+the repository's Working Protocol during the cutover. Use those entries for
+context. A historical Pending label or a proposed plan entry does not authorize
+execution. Pending source entries may still be triaged into canonical proposals.
+Discuss new work in the issue tracker or submit a proposal through
+the canonical workspace. Use [bugs.md](bugs.md) for repository-local defect
+details while its consumers are still in use.
