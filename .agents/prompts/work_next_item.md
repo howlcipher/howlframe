@@ -1,12 +1,7 @@
 # Work Next Item
 
-When invoked, perform the following steps:
-
-1. **Analyze Backlogs:** Read both `bugs.md` and `improvements.md`.
-2. **Find Highest ROI:** Identify the `Pending` item with the highest `Score (V×D÷E)` across both files. Bugs and Improvements compete on the same scale.
-3. **Execute:** Follow the Working Protocol defined in the backlogs to implement the fix or feature. Use a task journal in `docs/journals/` if the task is complex.
-4. **Discover:** If any new bugs or necessary improvements are discovered during execution, document them in the appropriate backlog (`bugs.md` or `improvements.md`) with a calculated score.
-5. **Complete:** Once the item is fully tested and verified, update its Status in the backlog to `Done (YYYY-MM-DD)`. Fill in the model columns if applicable.
-6. **Commit:** Commit the changes to the repository with a clear commit message referencing the issue number.
-
-*Note: Ensure all build artifacts are kept out of the repository root, as per the Working Protocol.*
+1. Read the [canonical project plan instructions](../../CONTRIBUTING.md#canonical-project-plan) and export the current published HowlFrame plan when accessible.
+2. Use the approved task assigned through the existing execution process. If no task is assigned, report candidate proposals for review. An unavailable or stale export blocks selection of new canonical work. For an existing authorized assignment, use its linked issue or PR and obtain any missing acceptance criteria before proceeding.
+3. Use the task's acceptance criteria and the repository Working Protocol. Consult numbered entries in [improvements.md](../../improvements.md) and [bugs.md](../../bugs.md) for relevant context. Use a task journal in `docs/journals/` when needed.
+4. Record discovered work as proposals or issues. Preserve verification evidence and report the outcome through the governing execution process.
+5. Commit verified changes with the authorized task or issue reference.

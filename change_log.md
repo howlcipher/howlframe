@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Direct contributor and agent planning intake to HowlProject and retain numbered historical references.
+
 ## v0.4.0 (prepared 2026-11-27; not yet tagged)
 
 Release notes: `docs/releases/v0.4.0.md`. Includes everything in v0.3.0.
