@@ -187,7 +187,7 @@ See:
 - [Bytecode reference](docs/reference/bytecode_reference.md)
 - [Bytecode capability notes](docs/reference/bytecode_capability_notes.md)
 - [Canonical project plan](CONTRIBUTING.md#canonical-project-plan)
-- [Historical improvement references](improvements.md)
+- [Historical improvement references](improvements.md) and the [stable reference contract](docs/reference/tracker_references.md)
 - [Bug log](bugs.md)
 
 ## Requirements

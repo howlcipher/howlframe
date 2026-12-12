@@ -3,6 +3,7 @@
 ## Unreleased
 
 * Direct contributor and agent planning intake to HowlProject and retain numbered historical references.
+* Define the stable `improvements.md #N` reference contract (`docs/reference/tracker_references.md`), guard it with a repository test, and mark HowlProject canonical placement with `.howlproject`. Diagnostic wording and the historical ledger are unchanged.
 
 ## v0.4.0 (prepared 2026-11-27; not yet tagged)
 
