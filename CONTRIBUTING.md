@@ -28,13 +28,15 @@ the HowlProject CLI from an authorized checkout with `pipx install .`, or replac
 
 ```sh
 workspace=/path/to/authorized/howl-workspace
-revision=$(git -C "$workspace" rev-parse --verify refs/howlproject/published)
-howlproject export --workspace "$workspace" --revision "$revision" --project howlframe
+howlproject roadmap --workspace "$workspace" --published --project howlframe --format text
 ```
 
-If publication advances before export, resolve the ref again. If the workspace
-is unavailable, use the issue or pull request associated with your assignment
-and ask the maintainer for missing planning context before selecting new work.
+The `roadmap` command needs HowlProject 1.3.0 or later. It shows the next
+action, open design decisions, bugs, features, technical debt and blockers, and
+HowlProject's `docs/roadmap.md` describes how to record the result. If the
+workspace is unavailable, use the issue or pull request associated with your
+assignment and ask the maintainer for missing planning context before selecting
+new work.
 
 [improvements.md](improvements.md) preserves numbered historical entries and
 the repository's Working Protocol during the cutover. Use those entries for
