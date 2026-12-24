@@ -91,6 +91,14 @@ func TestInspectArtifactHFBCFormat(t *testing.T) {
 
 	corrupt := bytes.Clone(current.Bytes())
 	corrupt[len(corrupt)-1] ^= 1
+	badMagic := bytes.Clone(current.Bytes())
+	badMagic[0] = 'X'
+	badVersion := bytes.Clone(current.Bytes())
+	binary.LittleEndian.PutUint32(badVersion[4:8], 3)
+	oversized := bytes.Clone(current.Bytes())
+	binary.LittleEndian.PutUint32(oversized[8:12], bytecode.MaxArtifactPayloadSize+1)
+	legacyCorrupt := bytes.Clone(legacy.Bytes())
+	legacyCorrupt[len(legacyCorrupt)-1] ^= 1
 	for _, tt := range []struct {
 		name   string
 		data   []byte
@@ -101,6 +109,11 @@ func TestInspectArtifactHFBCFormat(t *testing.T) {
 		{"current", current.Bytes(), "2", ""},
 		{"truncated", current.Bytes()[:4], "", "truncated artifact"},
 		{"corrupt", corrupt, "", "artifact integrity checksum mismatch or corrupted payload"},
+		{"legacy-corrupt", legacyCorrupt, "", "artifact integrity checksum mismatch or corrupted payload"},
+		{"magic", badMagic, "", "invalid artifact magic identifier"},
+		{"version", badVersion, "", "unsupported artifact version: expected 1 or 2, got 3"},
+		{"oversized", oversized, "", "artifact payload exceeds trusted maximum size"},
+		{"trailing", append(bytes.Clone(current.Bytes()), 0), "", "artifact integrity checksum mismatch or corrupted payload"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
