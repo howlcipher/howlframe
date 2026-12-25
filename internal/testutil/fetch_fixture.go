@@ -3,7 +3,6 @@ package testutil
 import (
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 )
 
@@ -17,12 +16,12 @@ func LockABIFetchFixture(t *testing.T) func() {
 	if err != nil {
 		t.Fatalf("open fetch fixture lock: %v", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFetchFixture(f); err != nil {
 		f.Close()
 		t.Fatalf("lock fetch fixture: %v", err)
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = unlockFetchFixture(f)
 		f.Close()
 	}
 }
