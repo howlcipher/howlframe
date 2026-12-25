@@ -3,6 +3,7 @@
 ## Unreleased
 
 * Read planning state with `howlproject roadmap` (HowlProject 1.3.0) in the contributor guide and the next-item prompt.
+* Add string `hfbc_format` to the existing `inspect --caps` and `-required-caps` JSON reports, identifying the validated artifact envelope independently of the compiler writer version.
 * Direct contributor and agent planning intake to HowlProject and retain numbered historical references.
 * Define the stable `improvements.md #N` reference contract (`docs/reference/tracker_references.md`), guard it with a repository test, and mark HowlProject canonical placement with `.howlproject`. Diagnostic wording and the historical ledger are unchanged.
 

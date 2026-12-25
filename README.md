@@ -54,6 +54,11 @@ the artifact envelope this compiler **writes**, derived from the bytecode writer
 They do not enumerate all legacy envelopes the reader accepts or identify the
 BCProgram instruction-set version. Check actual artifact compatibility as well
 as these fields before choosing a consumer artifact.
+`howlframe inspect --caps <artifact.hfbc>` and legacy `-required-caps` include
+an additive string `hfbc_format` in the existing JSON capability report. This
+field identifies the validated input artifact's envelope (for example, `"1"`
+or `"2"`), which may differ from the compiler's current writer version. Both
+commands inspect without executing the artifact.
 
 
 ## Why does it exist?

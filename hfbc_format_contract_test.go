@@ -72,20 +72,38 @@ func TestInspectArtifactHFBCFormat(t *testing.T) {
 		{Op: bytecode.OpLoadConst, OpString: "LOAD_CONST", ValueOperand: "synthetic"},
 		{Op: bytecode.OpWriteFile, OpString: "WRITE_FILE"},
 	}}
-	var payload, legacy, current bytes.Buffer
-	if err := gob.NewEncoder(&payload).Encode(prog); err != nil {
-		t.Fatal(err)
-	}
-	legacy.WriteString(bytecode.ArtifactMagic)
-	for _, value := range []uint32{1, uint32(payload.Len())} {
-		if err := binary.Write(&legacy, binary.LittleEndian, value); err != nil {
+	encodeLegacy := func(program *bytecode.BCProgram) []byte {
+		t.Helper()
+		var payload, legacy bytes.Buffer
+		if err := gob.NewEncoder(&payload).Encode(program); err != nil {
 			t.Fatal(err)
 		}
+		legacy.WriteString(bytecode.ArtifactMagic)
+		for _, value := range []uint32{1, uint32(payload.Len())} {
+			if err := binary.Write(&legacy, binary.LittleEndian, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sum := sha256.Sum256(payload.Bytes())
+		legacy.Write(sum[:])
+		legacy.Write(payload.Bytes())
+		return legacy.Bytes()
 	}
-	sum := sha256.Sum256(payload.Bytes())
-	legacy.Write(sum[:])
-	legacy.Write(payload.Bytes())
+	legacy := encodeLegacy(prog)
+	var current bytes.Buffer
 	if err := bytecode.WriteArtifact(&current, prog); err != nil {
+		t.Fatal(err)
+	}
+	invalid := &bytecode.BCProgram{Version: 1, Main: []bytecode.BCInstruction{
+		{OpString: "DOES_NOT_EXIST"},
+	}}
+	var invalidCurrent bytes.Buffer
+	if err := bytecode.WriteArtifact(&invalidCurrent, invalid); err != nil {
+		t.Fatal(err)
+	}
+	invalidLegacy := encodeLegacy(invalid)
+	doc, err := os.ReadFile("docs/cli.md")
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -97,7 +115,11 @@ func TestInspectArtifactHFBCFormat(t *testing.T) {
 	binary.LittleEndian.PutUint32(badVersion[4:8], 3)
 	oversized := bytes.Clone(current.Bytes())
 	binary.LittleEndian.PutUint32(oversized[8:12], bytecode.MaxArtifactPayloadSize+1)
-	legacyCorrupt := bytes.Clone(legacy.Bytes())
+	legacyMislabeled := bytes.Clone(legacy)
+	binary.LittleEndian.PutUint32(legacyMislabeled[4:8], 2)
+	currentMislabeled := bytes.Clone(current.Bytes())
+	binary.LittleEndian.PutUint32(currentMislabeled[4:8], 1)
+	legacyCorrupt := bytes.Clone(legacy)
 	legacyCorrupt[len(legacyCorrupt)-1] ^= 1
 	for _, tt := range []struct {
 		name   string
@@ -105,11 +127,15 @@ func TestInspectArtifactHFBCFormat(t *testing.T) {
 		format string
 		reason string
 	}{
-		{"legacy", legacy.Bytes(), "1", ""},
+		{"legacy", legacy, "1", ""},
 		{"current", current.Bytes(), "2", ""},
+		{"legacy-invalid-program", invalidLegacy, "", "structurally invalid bytecode program: main: instruction 0: unknown opcode"},
+		{"current-invalid-program", invalidCurrent.Bytes(), "", "structurally invalid bytecode program: main: instruction 0: unknown opcode"},
 		{"truncated", current.Bytes()[:4], "", "truncated artifact"},
 		{"corrupt", corrupt, "", "artifact integrity checksum mismatch or corrupted payload"},
 		{"legacy-corrupt", legacyCorrupt, "", "artifact integrity checksum mismatch or corrupted payload"},
+		{"legacy-mislabeled-as-current", legacyMislabeled, "", "artifact integrity checksum mismatch or corrupted payload"},
+		{"current-mislabeled-as-legacy", currentMislabeled, "", "artifact integrity checksum mismatch or corrupted payload"},
 		{"magic", badMagic, "", "invalid artifact magic identifier"},
 		{"version", badVersion, "", "unsupported artifact version: expected 1 or 2, got 3"},
 		{"oversized", oversized, "", "artifact payload exceeds trusted maximum size"},
@@ -148,6 +174,12 @@ func TestInspectArtifactHFBCFormat(t *testing.T) {
 					if report.Format != tt.format {
 						t.Fatalf("format = %q, want %q", report.Format, tt.format)
 					}
+					if tt.format == "2" && !bytes.Contains(doc, bytes.TrimSpace(out)) {
+						t.Fatalf("CLI reference lacks current capability report example: %s", out)
+					}
+					if !reflect.DeepEqual(report.Capabilities, []string{"filesystem"}) {
+						t.Fatalf("unexpected filesystem requirement: %s", out)
+					}
 					if !reflect.DeepEqual(report.Report, bytecode.RequiredCapabilities(prog)) {
 						t.Fatalf("unexpected capability report: %s", out)
 					}
@@ -159,6 +191,18 @@ func TestInspectArtifactHFBCFormat(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(dir, "synthetic.txt")); !os.IsNotExist(err) {
 				t.Fatalf("inspection executed or stat failed: %v", err)
+			}
+			if tt.reason == "" {
+				// Verify that the fixture can actually write the marker when run.
+				cmd := exec.Command(bin, "run", "--allow-caps", "filesystem:write=.", path)
+				cmd.Dir = dir
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("run fixture: %v: %s", err, out)
+				}
+				marker, err := os.ReadFile(filepath.Join(dir, "synthetic.txt"))
+				if err != nil || string(marker) != "synthetic" {
+					t.Fatalf("fixture marker = %q, err = %v", marker, err)
+				}
 			}
 		})
 	}
