@@ -4,6 +4,7 @@
 
 * Isolate Unix task and status API integration tests with per-scenario loopback ephemeral listeners from the normal bytecode runner and fresh task state. Neither suite binds its application's fixed port any more, and each reproduces the port conflict on a port the test owns.
 
+* Make the shared ABI fetch test fixture lock build on Windows using native file locking while preserving Unix `flock` coordination. Native Unix contention and Windows amd64 cross-compilation are covered by verification.
 * Add the bytecode runner option `--ephemeral-http-listener` for OS-assigned HTTP ports on an explicit loopback IP. Source and artifact execution report the actual bound address on stdout after binding, while retaining network capability enforcement and HTTP timeouts. The default mode retains its `Listening on <port>` announcement before binding.
 
 * Return exit status `2` for invalid resource limit flags across modern run targets and legacy runners (issue #236), preserving existing diagnostic formats and runtime failure status.

@@ -278,6 +278,9 @@ items #73/#74 for that remaining language-surface work.
 Agent session trust tests explicitly set and verify fixture permissions before
 checking refusal, so public trust directories and keys are tested consistently
 under umasks `0022` and `0077`.
+The ABI fetch fixture uses platform-specific exclusive file locking on Unix
+and Windows. Native Unix contention is tested, and the Windows helper is
+covered by cross-build verification.
 
 ## Language Roots
 
