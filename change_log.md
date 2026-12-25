@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Return exit status `2` for invalid resource limit flags across modern run targets and legacy runners (issue #236), preserving existing diagnostic formats and runtime failure status.
+
 * Read planning state with `howlproject roadmap` (HowlProject 1.3.0) in the contributor guide and the next-item prompt.
 * Direct contributor and agent planning intake to HowlProject and retain numbered historical references.
 * Define the stable `improvements.md #N` reference contract (`docs/reference/tracker_references.md`), guard it with a repository test, and mark HowlProject canonical placement with `.howlproject`. Diagnostic wording and the historical ledger are unchanged.

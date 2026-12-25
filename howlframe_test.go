@@ -1819,6 +1819,15 @@ func TestRunBytecodeResourceFlags(t *testing.T) {
 				if (tc.flag == "" && err != nil) || (tc.flag != "" && err == nil) || !strings.Contains(string(output), tc.want) {
 					t.Fatalf("error %v output %q; want %q", err, output, tc.want)
 				}
+				if tc.flag != "" {
+					wantExit := 2
+					if tc.artifact != "trivial" {
+						wantExit = 1
+					}
+					if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != wantExit {
+						t.Fatalf("want exit %d, got %v: %s", wantExit, err, output)
+					}
+				}
 				if tc.artifact != "trivial" && !strings.Contains(string(output), `"code":"LIMIT_EXCEEDED"`) {
 					t.Fatalf("unstructured limit: %s", output)
 				}
