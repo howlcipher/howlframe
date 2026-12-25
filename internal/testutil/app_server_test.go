@@ -1,3 +1,5 @@
+//go:build unix
+
 package testutil
 
 import (
@@ -6,15 +8,15 @@ import (
 	"testing"
 )
 
-func TestEphemeralServingRequiresOneServingCall(t *testing.T) {
-	const call = "err := server.ListenAndServe()\n"
-	got, err := ephemeralServing(call)
-	if err != nil || strings.Contains(got, "ListenAndServe") || !strings.Contains(got, `net.Listen("tcp", "127.0.0.1:0")`) {
-		t.Fatalf("overlay not applied: %v %s", err, got)
+func TestAppListenerURL(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:1", "127.0.0.1:65535"} {
+		if got, err := appListenerURL(address); err != nil || got != "http://"+address {
+			t.Errorf("address %q: got %q, err=%v", address, got, err)
+		}
 	}
-	for _, source := range []string{"", call + call} {
-		if _, err := ephemeralServing(source); err == nil || !strings.Contains(err.Error(), "update test overlay") {
-			t.Errorf("source %q: got error %v", source, err)
+	for _, address := range []string{"8080", "localhost:8080", "192.0.2.1:8080", "127.0.0.2:8080", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:bad", "127.0.0.1:+1", "[127.0.0.1]:1", "127.0.0.1:8080/path"} {
+		if got, err := appListenerURL(address); err == nil || got != "" {
+			t.Errorf("address %q: got %q, err=%v; expected rejection", address, got, err)
 		}
 	}
 }

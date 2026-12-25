@@ -1,3 +1,5 @@
+//go:build unix
+
 package status_api_test
 
 import (

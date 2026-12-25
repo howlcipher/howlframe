@@ -1,8 +1,9 @@
+//go:build unix
+
 package testutil
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,8 +35,8 @@ func withServerPort(source, port string) (string, error) {
 // CompileWithOccupiedPort reproduces the fixed port conflict and returns the
 // conflicting bytecode. It compiles a copy of source whose port belongs to a
 // listener this test already owns, then requires that bytecode to fail to bind
-// without the test overlay. The listener stays open until the test ends, so the
-// result never depends on who holds the application's real port.
+// with the default listener policy. The listener stays open until the test ends,
+// so the result never depends on who holds the application's real port.
 func CompileWithOccupiedPort(t *testing.T, workDir, source, caps string, env []string) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -63,7 +65,7 @@ func CompileWithOccupiedPort(t *testing.T, workDir, source, caps string, env []s
 	if out, err := runHowlFrame(workDir, nil, "-compile-bc", copied, "-o", artifact); err != nil {
 		t.Fatalf("compile with occupied port: %v, out: %s", err, out)
 	}
-	out, err := runHowlFrame(workDir, env, "-run-bc", "-allow-caps", caps, artifact)
+	out, err := runHowlFrame(workDir, env, "run", "--allow-caps", caps, "--listen-host", "127.0.0.1", artifact)
 	if err == nil || !strings.Contains(out, "address already in use") {
 		t.Fatalf("expected conflict on port %s, got err=%v out=%s", port, err, out)
 	}
@@ -83,23 +85,8 @@ func runHowlFrame(workDir string, env []string, args ...string) (string, error) 
 	return string(out), err
 }
 
-// ephemeralServing replaces the VM's single serving call with one that binds
-// loopback port zero, reports the address, and serves on that same listener.
-func ephemeralServing(source string) (string, error) {
-	const original = "err := server.ListenAndServe()"
-	const replacement = `listener, err := net.Listen("tcp", "127.0.0.1:0")
- if err == nil {
- fmt.Fprintln(vm.Out, "Test listener: "+listener.Addr().String())
- err = server.Serve(listener)
- }`
-	if n := strings.Count(source, original); n != 1 {
-		return "", fmt.Errorf("VM serving implementation changed (%d serving calls, want 1); update test overlay", n)
-	}
-	return strings.Replace(source, original, replacement, 1), nil
-}
-
-// StartAppServer runs standalone bytecode with a test-only VM overlay.
-// The server owns its ephemeral listener from allocation through serving.
+// StartAppServer runs standalone bytecode using the runner's ephemeral HTTP listener.
+// The server owns its listener from allocation through serving.
 func StartAppServer(t *testing.T, workDir, artifact, caps, method, path string, env []string) string {
 	t.Helper()
 	url, err := startAppServer(t, workDir, artifact, caps, method, path, env)
@@ -112,42 +99,25 @@ func StartAppServer(t *testing.T, workDir, artifact, caps, method, path string, 
 // startAppServer returns an error when the server exits or never becomes ready.
 func startAppServer(t *testing.T, workDir, artifact, caps, method, path string, env []string) (string, error) {
 	t.Helper()
-	vmPath, err := filepath.Abs(filepath.Join(workDir, "../../internal/vm/vm.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := os.ReadFile(vmPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	overlaid, err := ephemeralServing(string(source))
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	patched := filepath.Join(dir, "vm.go")
-	if err := os.WriteFile(patched, []byte(overlaid), 0600); err != nil {
-		t.Fatal(err)
-	}
-	overlay := filepath.Join(dir, "overlay.json")
-	data, err := json.Marshal(map[string]any{"Replace": map[string]string{vmPath: patched}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(overlay, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	logPath := filepath.Join(dir, "server.log")
+	logPath := filepath.Join(dir, "stdout.log")
 	log, err := os.Create(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	cmd := exec.Command("go", "run", "-overlay="+overlay, "../../howlframe.go", "-run-bc", "-allow-caps", caps, artifact)
+	stderrPath := filepath.Join(dir, "stderr.log")
+	stderr, err := os.Create(stderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderr.Close()
+	cmd := exec.Command("go", "run", "../../howlframe.go", "run", "--allow-caps", caps,
+		"--listen-host", "127.0.0.1", "--ephemeral-http-listener", artifact)
 	cmd.Dir = workDir
 	cmd.Env = append(cmd.Environ(), env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdout, cmd.Stderr = log, log
+	cmd.Stdout, cmd.Stderr = log, stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +136,8 @@ func startAppServer(t *testing.T, workDir, artifact, caps, method, path string, 
 		select {
 		case <-done:
 			output, _ := os.ReadFile(logPath)
-			return "", fmt.Errorf("server exited: %v; log: %s", exitErr, output)
+			errors, _ := os.ReadFile(stderrPath)
+			return "", fmt.Errorf("server exited: %v; stdout: %s; stderr: %s", exitErr, output, errors)
 		default:
 		}
 		output, err := os.ReadFile(logPath)
@@ -175,10 +146,14 @@ func startAppServer(t *testing.T, workDir, artifact, caps, method, path string, 
 		}
 		lines := strings.Split(string(output), "\n")
 		for _, line := range lines[:len(lines)-1] {
-			if !strings.HasPrefix(line, "Test listener: ") {
+			address, ok := strings.CutPrefix(line, "Listening on ")
+			if !ok {
 				continue
 			}
-			url := "http://" + strings.TrimPrefix(line, "Test listener: ")
+			url, err := appListenerURL(address)
+			if err != nil {
+				return "", err
+			}
 			req, err := http.NewRequest(method, url+path, strings.NewReader("{}"))
 			if err != nil {
 				continue
@@ -195,5 +170,17 @@ func startAppServer(t *testing.T, workDir, artifact, caps, method, path string, 
 		time.Sleep(100 * time.Millisecond)
 	}
 	output, _ := os.ReadFile(logPath)
-	return "", fmt.Errorf("server did not become ready: %s", output)
+	errors, _ := os.ReadFile(stderrPath)
+	return "", fmt.Errorf("server did not become ready: stdout: %s; stderr: %s", output, errors)
+}
+
+// appListenerURL only accepts the address requested from the runner and a
+// nonzero TCP port, avoiding readiness requests to any other host.
+func appListenerURL(address string) (string, error) {
+	host, port, err := net.SplitHostPort(address)
+	portNumber, portErr := strconv.Atoi(port)
+	if err != nil || host != "127.0.0.1" || portErr != nil || portNumber < 1 || portNumber > 65535 || address != net.JoinHostPort(host, strconv.Itoa(portNumber)) {
+		return "", fmt.Errorf("invalid loopback listener address %q", address)
+	}
+	return "http://" + net.JoinHostPort(host, port), nil
 }

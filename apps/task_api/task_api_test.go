@@ -1,3 +1,5 @@
+//go:build unix
+
 package task_api_test
 
 import (
