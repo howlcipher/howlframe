@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Make the shared ABI fetch test fixture lock build on Windows using native file locking while preserving Unix `flock` coordination. Native Unix contention and Windows amd64 cross-compilation are covered by verification.
+
 * Return exit status `2` for invalid resource limit flags across modern run targets and legacy runners (issue #236), preserving existing diagnostic formats and runtime failure status.
 
 * Read planning state with `howlproject roadmap` (HowlProject 1.3.0) in the contributor guide and the next-item prompt.
