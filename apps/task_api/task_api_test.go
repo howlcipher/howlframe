@@ -1,7 +1,6 @@
 package task_api_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,12 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
-	"time"
-)
 
-const baseURL = "http://localhost:8091"
+	"github.com/howlcipher/howlframe/internal/testutil"
+)
 
 func compileBytecode(t *testing.T, srcDir, outPath string) {
 	t.Helper()
@@ -28,63 +25,18 @@ func compileBytecode(t *testing.T, srcDir, outPath string) {
 	}
 }
 
-// startServer launches the compiled bytecode as a standalone HTTP server in
-// its own process group, so it (and any child it spawns) can be reliably
-// SIGKILLed even if the test fails or times out.
-func startServer(t *testing.T, workDir, bcAbsPath, caps string) *exec.Cmd {
+func startServer(t *testing.T, workDir, bcAbsPath, caps string) string {
 	t.Helper()
-	args := []string{"run", "../../howlframe.go", "-run-bc"}
-	if caps != "" {
-		args = append(args, "-allow-caps", caps)
+	baseURL := testutil.StartAppServer(t, workDir, bcAbsPath, caps, "POST", "/tasks/list", nil)
+	status, body := doPost(t, baseURL, "/tasks/list", "{}")
+	tasks, ok := body["tasks"].([]any)
+	if status != 200 || !ok || len(tasks) != 0 {
+		t.Fatalf("expected empty task state: %d %v", status, body)
 	}
-	args = append(args, bcAbsPath)
-	cmd := exec.Command("go", args...)
-	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var logBuf bytes.Buffer
-	cmd.Stdout = &logBuf
-	cmd.Stderr = &logBuf
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("failed to start server: %v", err)
-	}
-
-	errc := make(chan error, 1)
-	go func() {
-		errc <- cmd.Wait()
-	}()
-
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-errc
-		}
-	})
-	if !waitForServer(t, baseURL+"/tasks/list", 5*time.Second, errc) {
-		t.Fatalf("server did not become ready; log: %s", logBuf.String())
-	}
-	return cmd
+	return baseURL
 }
 
-func waitForServer(t *testing.T, url string, timeout time.Duration, errc <-chan error) bool {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-errc:
-			t.Fatalf("server process exited prematurely: %v", err)
-		default:
-		}
-		resp, err := http.Post(url, "application/json", strings.NewReader("{}"))
-		if err == nil {
-			resp.Body.Close()
-			return true
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return false
-}
-
-func doPost(t *testing.T, path, body string) (int, map[string]any) {
+func doPost(t *testing.T, baseURL, path, body string) (int, map[string]any) {
 	t.Helper()
 	resp, err := http.Post(baseURL+path, "application/json", strings.NewReader(body))
 	if err != nil {
@@ -101,7 +53,7 @@ func doPost(t *testing.T, path, body string) (int, map[string]any) {
 	return resp.StatusCode, result
 }
 
-func doRaw(t *testing.T, method, path, body string) (int, []byte) {
+func doRaw(t *testing.T, baseURL, method, path, body string) (int, []byte) {
 	t.Helper()
 	req, err := http.NewRequest(method, baseURL+path, strings.NewReader(body))
 	if err != nil {
@@ -117,7 +69,7 @@ func doRaw(t *testing.T, method, path, body string) (int, []byte) {
 }
 
 // TestTaskAPI runs the full CRUD lifecycle, validation, concurrency, and
-// stress suite against one long-lived standalone-bytecode server process.
+// stress suite against independent standalone-bytecode server processes.
 func TestTaskAPI(t *testing.T) {
 	srcDir, err := os.Getwd()
 	if err != nil {
@@ -126,63 +78,84 @@ func TestTaskAPI(t *testing.T) {
 	bcPath := filepath.Join(t.TempDir(), "task_api.hfbc")
 	compileBytecode(t, srcDir, bcPath)
 
-	startServer(t, srcDir, bcPath, "network,database")
-
 	t.Run("lifecycle", func(t *testing.T) {
-		status, body := doPost(t, "/tasks/create", `{"title":"Fix CI"}`)
+		baseURL := startServer(t, srcDir, bcPath, "network,database")
+		status, body := doPost(t, baseURL, "/tasks/create", `{"title":"Fix CI"}`)
 		if status != 201 || body["id"] != "1" || body["title"] != "Fix CI" || body["status"] != "open" {
 			t.Fatalf("create 1 unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/create", `{"title":"Write docs"}`)
+		status, body = doPost(t, baseURL, "/tasks/create", `{"title":"Write docs"}`)
 		if status != 201 || body["id"] != "2" {
 			t.Fatalf("create 2 unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/list", `{}`)
+		status, body = doPost(t, baseURL, "/tasks/list", `{}`)
 		tasks, _ := body["tasks"].([]any)
 		if status != 200 || len(tasks) != 2 {
 			t.Fatalf("list unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/get", `{"id":"1"}`)
+		status, body = doPost(t, baseURL, "/tasks/get", `{"id":"1"}`)
 		if status != 200 || body["status"] != "open" {
 			t.Fatalf("get 1 unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/complete", `{"id":"1"}`)
+		status, body = doPost(t, baseURL, "/tasks/complete", `{"id":"1"}`)
 		if status != 200 || body["status"] != "done" {
 			t.Fatalf("complete 1 unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/get", `{"id":"1"}`)
+		status, body = doPost(t, baseURL, "/tasks/get", `{"id":"1"}`)
 		if status != 200 || body["status"] != "done" {
 			t.Fatalf("get 1 after complete unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/complete", `{"id":"1"}`)
+		status, body = doPost(t, baseURL, "/tasks/complete", `{"id":"1"}`)
 		if status != 200 || body["status"] != "done" {
 			t.Fatalf("idempotent complete unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/delete", `{"id":"1"}`)
+		status, body = doPost(t, baseURL, "/tasks/delete", `{"id":"1"}`)
 		if status != 200 || body["deleted"] != "1" {
 			t.Fatalf("delete 1 unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/get", `{"id":"1"}`)
+		status, body = doPost(t, baseURL, "/tasks/get", `{"id":"1"}`)
 		if status != 404 || body["error"] != "not_found" {
 			t.Fatalf("get after delete unexpected: %d %v", status, body)
 		}
 
-		status, body = doPost(t, "/tasks/list", `{}`)
+		status, body = doPost(t, baseURL, "/tasks/list", `{}`)
 		tasks, _ = body["tasks"].([]any)
 		if status != 200 || len(tasks) != 1 {
 			t.Fatalf("list after delete unexpected (deleted-id gap): %d %v", status, body)
 		}
+	})
 
-		// Clean up task 2 for a known starting state before later subtests.
-		doPost(t, "/tasks/delete", `{"id":"2"}`)
+	t.Run("configured_port_occupied", func(t *testing.T) {
+		occupied := testutil.CompileWithOccupiedPort(t, srcDir, "task_api.howl", "network,database", nil)
+		startServer(t, srcDir, occupied, "network,database")
+	})
+
+	t.Run("independent_servers", func(t *testing.T) {
+		first := startServer(t, srcDir, bcPath, "network,database")
+		status, body := doPost(t, first, "/tasks/create", `{"title":"first"}`)
+		if status != 201 || body["id"] != "1" {
+			t.Fatalf("first create: %d %v", status, body)
+		}
+		second := startServer(t, srcDir, bcPath, "network,database")
+		if first == second {
+			t.Fatal("servers share an address")
+		}
+		status, body = doPost(t, second, "/tasks/create", `{"title":"second"}`)
+		if status != 201 || body["id"] != "1" {
+			t.Fatalf("second create: %d %v", status, body)
+		}
+		status, body = doPost(t, first, "/tasks/get", `{"id":"1"}`)
+		if status != 200 || body["title"] != "first" {
+			t.Fatalf("first server state changed: %d %v", status, body)
+		}
 	})
 
 	t.Run("validation", func(t *testing.T) {
@@ -204,7 +177,8 @@ func TestTaskAPI(t *testing.T) {
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
-				status, body := doPost(t, c.path, c.body)
+				baseURL := startServer(t, srcDir, bcPath, "network,database")
+				status, body := doPost(t, baseURL, c.path, c.body)
 				if status != c.wantStatus || body["error"] != c.wantErr {
 					t.Errorf("%s: got %d %v, want %d error=%q", c.name, status, body, c.wantStatus, c.wantErr)
 				}
@@ -212,17 +186,19 @@ func TestTaskAPI(t *testing.T) {
 		}
 
 		t.Run("unmatched route returns stock 404", func(t *testing.T) {
-			status, data := doRaw(t, "GET", "/does-not-exist", "")
+			baseURL := startServer(t, srcDir, bcPath, "network,database")
+			status, data := doRaw(t, baseURL, "GET", "/does-not-exist", "")
 			if status != 404 {
 				t.Errorf("expected 404 for unmatched route, got %d body=%s", status, data)
 			}
 		})
 
 		t.Run("method is not enforced (documented deviation)", func(t *testing.T) {
+			baseURL := startServer(t, srcDir, bcPath, "network,database")
 			// Create via GET (not POST) is expected to succeed identically,
 			// since the standalone bytecode HTTP runtime does not expose
 			// the request method to application code.
-			status, data := doRaw(t, "GET", "/tasks/list", "")
+			status, data := doRaw(t, baseURL, "GET", "/tasks/list", "")
 			if status != 200 {
 				t.Errorf("expected GET /tasks/list to behave like POST, got %d body=%s", status, data)
 			}
@@ -230,6 +206,7 @@ func TestTaskAPI(t *testing.T) {
 	})
 
 	t.Run("concurrency", func(t *testing.T) {
+		baseURL := startServer(t, srcDir, bcPath, "network,database")
 		const n = 20
 		var wg sync.WaitGroup
 		ids := make([]string, n)
@@ -249,6 +226,10 @@ func TestTaskAPI(t *testing.T) {
 				var body map[string]any
 				if err := json.Unmarshal(data, &body); err != nil {
 					errs[i] = err
+					return
+				}
+				if resp.StatusCode != http.StatusCreated {
+					errs[i] = fmt.Errorf("unexpected status %d: %v", resp.StatusCode, body)
 					return
 				}
 				if id, ok := body["id"].(string); ok {
@@ -291,7 +272,7 @@ func TestTaskAPI(t *testing.T) {
 		}
 
 		// A handful of concurrent GETs against a known task must all agree.
-		status, body := doPost(t, "/tasks/create", `{"title":"read-target"}`)
+		status, body := doPost(t, baseURL, "/tasks/create", `{"title":"read-target"}`)
 		if status != 201 {
 			t.Fatalf("setup create for concurrent reads failed: %d %v", status, body)
 		}
@@ -303,7 +284,7 @@ func TestTaskAPI(t *testing.T) {
 			readWg.Add(1)
 			go func(i int) {
 				defer readWg.Done()
-				s, _ := doPost(t, "/tasks/get", fmt.Sprintf(`{"id":%q}`, readID))
+				s, _ := doPost(t, baseURL, "/tasks/get", fmt.Sprintf(`{"id":%q}`, readID))
 				readStatuses[i] = s
 			}(i)
 		}
@@ -316,34 +297,38 @@ func TestTaskAPI(t *testing.T) {
 	})
 
 	t.Run("stress_100_tasks", func(t *testing.T) {
+		baseURL := startServer(t, srcDir, bcPath, "network,database")
 		var created []string
 		for i := 0; i < 100; i++ {
-			status, body := doPost(t, "/tasks/create", fmt.Sprintf(`{"title":"stress-%d"}`, i))
+			status, body := doPost(t, baseURL, "/tasks/create", fmt.Sprintf(`{"title":"stress-%d"}`, i))
 			if status != 201 {
 				t.Fatalf("stress create %d failed: %d %v", i, status, body)
 			}
 			id, _ := body["id"].(string)
+			if id != fmt.Sprint(i+1) {
+				t.Fatalf("stress create %d returned id %q", i, id)
+			}
 			created = append(created, id)
 		}
 
-		status, body := doPost(t, "/tasks/list", `{}`)
+		status, body := doPost(t, baseURL, "/tasks/list", `{}`)
 		if status != 200 {
 			t.Fatalf("stress list failed: %d %v", status, body)
 		}
 		tasks, _ := body["tasks"].([]any)
-		if len(tasks) < 100 {
-			t.Fatalf("stress list expected at least 100 tasks, got %d", len(tasks))
+		if len(tasks) != 100 {
+			t.Fatalf("stress list expected exactly 100 tasks, got %d", len(tasks))
 		}
 
 		// Complete the even-indexed tasks, delete the odd-indexed ones.
 		for i, id := range created {
 			if i%2 == 0 {
-				status, body := doPost(t, "/tasks/complete", fmt.Sprintf(`{"id":%q}`, id))
+				status, body := doPost(t, baseURL, "/tasks/complete", fmt.Sprintf(`{"id":%q}`, id))
 				if status != 200 || body["status"] != "done" {
 					t.Errorf("stress complete %s failed: %d %v", id, status, body)
 				}
 			} else {
-				status, body := doPost(t, "/tasks/delete", fmt.Sprintf(`{"id":%q}`, id))
+				status, body := doPost(t, baseURL, "/tasks/delete", fmt.Sprintf(`{"id":%q}`, id))
 				if status != 200 {
 					t.Errorf("stress delete %s failed: %d %v", id, status, body)
 				}
@@ -351,7 +336,7 @@ func TestTaskAPI(t *testing.T) {
 		}
 
 		for i, id := range created {
-			status, body := doPost(t, "/tasks/get", fmt.Sprintf(`{"id":%q}`, id))
+			status, body := doPost(t, baseURL, "/tasks/get", fmt.Sprintf(`{"id":%q}`, id))
 			if i%2 == 0 {
 				if status != 200 || body["status"] != "done" {
 					t.Errorf("stress verify %s expected done, got %d %v", id, status, body)
@@ -410,8 +395,8 @@ func TestTaskAPICapabilities(t *testing.T) {
 	})
 
 	t.Run("network and database together work end to end", func(t *testing.T) {
-		startServer(t, srcDir, bcPath, "network,database")
-		status, body := doPost(t, "/tasks/create", `{"title":"caps-ok"}`)
+		baseURL := startServer(t, srcDir, bcPath, "network,database")
+		status, body := doPost(t, baseURL, "/tasks/create", `{"title":"caps-ok"}`)
 		if status != 201 || body["title"] != "caps-ok" {
 			t.Errorf("expected successful create with both capabilities, got %d %v", status, body)
 		}
@@ -467,54 +452,30 @@ func TestTaskAPIStandaloneBytecode(t *testing.T) {
 	// the given .hfbc path and never touches .howl source; passing the
 	// isolated absolute path as the argument demonstrates exactly that,
 	// regardless of which directory the compiler process itself runs from.
-	cmd := exec.Command("go", "run", "../../howlframe.go", "-run-bc", "-allow-caps", "network,database", isolatedBc)
-	cmd.Dir = srcDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var logBuf bytes.Buffer
-	cmd.Stdout = &logBuf
-	cmd.Stderr = &logBuf
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("failed to start standalone server: %v", err)
-	}
+	baseURL := startServer(t, srcDir, isolatedBc, "network,database")
 
-	errc := make(chan error, 1)
-	go func() {
-		errc <- cmd.Wait()
-	}()
-
-	defer func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-errc
-		}
-	}()
-
-	if !waitForServer(t, baseURL+"/tasks/list", 5*time.Second, errc) {
-		t.Fatalf("standalone server did not become ready; log: %s", logBuf.String())
-	}
-
-	status, body := doPost(t, "/tasks/create", `{"title":"standalone proof"}`)
+	status, body := doPost(t, baseURL, "/tasks/create", `{"title":"standalone proof"}`)
 	if status != 201 || body["title"] != "standalone proof" {
 		t.Fatalf("standalone create failed: %d %v", status, body)
 	}
 	id, _ := body["id"].(string)
 
-	status, body = doPost(t, "/tasks/get", fmt.Sprintf(`{"id":%q}`, id))
+	status, body = doPost(t, baseURL, "/tasks/get", fmt.Sprintf(`{"id":%q}`, id))
 	if status != 200 || body["title"] != "standalone proof" {
 		t.Fatalf("standalone get failed: %d %v", status, body)
 	}
 
-	status, body = doPost(t, "/tasks/complete", fmt.Sprintf(`{"id":%q}`, id))
+	status, body = doPost(t, baseURL, "/tasks/complete", fmt.Sprintf(`{"id":%q}`, id))
 	if status != 200 || body["status"] != "done" {
 		t.Fatalf("standalone complete failed: %d %v", status, body)
 	}
 
-	status, body = doPost(t, "/tasks/delete", fmt.Sprintf(`{"id":%q}`, id))
+	status, body = doPost(t, baseURL, "/tasks/delete", fmt.Sprintf(`{"id":%q}`, id))
 	if status != 200 || body["deleted"] != id {
 		t.Fatalf("standalone delete failed: %d %v", status, body)
 	}
 
-	status, body = doPost(t, "/tasks/get", fmt.Sprintf(`{"id":%q}`, id))
+	status, body = doPost(t, baseURL, "/tasks/get", fmt.Sprintf(`{"id":%q}`, id))
 	if status != 404 {
 		t.Fatalf("standalone get-after-delete expected 404, got: %d %v", status, body)
 	}
