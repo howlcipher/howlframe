@@ -54,6 +54,11 @@ the artifact envelope this compiler **writes**, derived from the bytecode writer
 They do not enumerate all legacy envelopes the reader accepts or identify the
 BCProgram instruction-set version. Check actual artifact compatibility as well
 as these fields before choosing a consumer artifact.
+`howlframe inspect --caps <artifact.hfbc>` and legacy `-required-caps` include
+an additive string `hfbc_format` in the existing JSON capability report. This
+field identifies the validated input artifact's envelope (for example, `"1"`
+or `"2"`), which may differ from the compiler's current writer version. Both
+commands inspect without executing the artifact.
 
 
 ## Why does it exist?
@@ -268,6 +273,12 @@ against `wasmtime`. Aggregates (`list`/`dict`), printing, strings, and type
 conversions still fail with an explicit backend error; see improvements.md
 items #73/#74 for that remaining language-surface work.
 
+## Testing
+
+Agent session trust tests explicitly set and verify fixture permissions before
+checking refusal, so public trust directories and keys are tested consistently
+under umasks `0022` and `0077`.
+
 ## Language Roots
 
 HowlFrame programs use one root form:
@@ -309,10 +320,24 @@ HowlFrame programs use one root form:
 Run it:
 
 ```bash
-go run howlframe.go examples/hello.howl
+go run howlframe.go run --allow-caps network examples/hello.howl
 ```
 
-This serves the program from the bytecode VM. To run it as generated Go instead:
+Stop the server with Ctrl-C when finished. To run the same source on an OS-assigned loopback port, for example in
+concurrent integration tests:
+
+```bash
+go run howlframe.go run --allow-caps network --listen-host 127.0.0.1 --ephemeral-http-listener examples/hello.howl
+```
+
+After the bind succeeds, stdout contains `Listening on 127.0.0.1:<port>`,
+where `<port>` is the actual allocated port. Use that address for requests.
+The runner option also works with compiled `.hfbc` artifacts, requires an
+explicit loopback IP and the bytecode target, and still requires network
+authority and a valid application port in the range 1..65535.
+See [CLI options](docs/cli.md#howlframe-run) for restrictions.
+
+To run the example as generated Go instead:
 
 ```bash
 go run howlframe.go build examples/hello.howl --target go
@@ -544,6 +569,8 @@ go run howlframe.go -run-bc --max-instructions 1000000 /tmp/test_store_bytecode.
 ```
 
 The ceiling is the maximum number of VM instructions allowed. A program that needs exactly the configured count succeeds; the next attempted instruction fails before dispatch with structured `LIMIT_EXCEEDED`. Zero, negative, malformed, and overflowed values are rejected before bytecode execution. There is no unlimited value.
+
+Invalid resource limit flag values exit with status `2` on `howlframe run` and legacy `-run-bc`. The modern interpreter targets also validate these values. Legacy `-run` reports invalid resource limit values with status `2` and continues to refuse valid bytecode resource limit flags. The existing diagnostic formats are retained. Runtime resource exhaustion continues to exit with status `1`. The `--max-startup-instructions` and `--max-exec-millis` flags accept zero as their documented sentinel values; the other numeric limits require positive values, and a supplied nonempty `--deadline` must be a positive duration.
 
 Execution policy is not HowlFrame source syntax and is not stored in HFIR or the bytecode artifact. Application code cannot raise its own budget. Instruction budget and capabilities are independent: more instructions never grant access to external resources.
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -94,16 +95,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, "--receipt requires -run-bc; interpreter receipts are unsupported")
 		os.Exit(1)
 	}
-	if *runBc {
-		if _, err := configureBytecodeExecutionPolicy(
+	var executionPolicy vm.ExecutionPolicy
+	var policyErr error
+	if *runBc || *runMode {
+		executionPolicy, policyErr = configureBytecodeExecutionPolicy(
 			flag.CommandLine,
 			*maxInstructions, *maxStartupInst, *maxCallDepth,
 			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline,
 			*maxProcesses, *maxExecMillis,
 			*maxEventInst, *maxEventMemory, *maxStateBytes,
 			*listenHost, *accessLog, *timingLog,
-		); err != nil {
-			ast.ReportError(err.Error(), 0, 0)
+		)
+		if *runBc && policyErr != nil {
+			if errors.Is(policyErr, errInvalidListenHost) {
+				ast.ReportError(policyErr.Error(), 0, 0)
+			}
+			ast.ReportUsageError(policyErr.Error(), 0, 0)
 		}
 	}
 	if *outDir != "" && strings.HasPrefix(*outDir, "-") {
@@ -173,7 +180,13 @@ func main() {
 			if name == "allow-caps" {
 				modes = "-run-bc or -run"
 			}
-			ast.ReportError(fmt.Sprintf("-%s applies only when a program runs (with %s); to run %s with it, use: howlframe run --%s <value> %s", name, modes, inputFile, name, inputFile), 0, 0)
+			message := fmt.Sprintf("-%s applies only when a program runs (with %s); to run %s with it, use: howlframe run --%s <value> %s", name, modes, inputFile, name, inputFile)
+			// Preserve the first unsupported flag diagnostic even when a later
+			// resource limit determines the usage error status.
+			if *runMode && policyErr != nil && !errors.Is(policyErr, errInvalidListenHost) {
+				ast.ReportUsageError(message, 0, 0)
+			}
+			ast.ReportError(message, 0, 0)
 		}
 	}
 
@@ -191,22 +204,6 @@ func main() {
 		prog, err := bytecode.ReadArtifact(bytes.NewReader(content))
 		if err != nil {
 			ast.ReportError(fmt.Sprintf("Cannot parse bytecode: %v", err), 0, 0)
-		}
-		executionPolicy, policyErr := configureBytecodeExecutionPolicy(
-			flag.CommandLine,
-			*maxInstructions, *maxStartupInst, *maxCallDepth,
-			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline,
-			*maxProcesses, *maxExecMillis,
-			*maxEventInst, *maxEventMemory, *maxStateBytes,
-			*listenHost, *accessLog, *timingLog,
-		)
-		if policyErr != nil {
-			if strings.Contains(policyErr.Error(), "listen-host") {
-				fmt.Fprintln(os.Stderr, policyErr)
-				os.Exit(2)
-			}
-			fmt.Fprintln(os.Stderr, policyErr)
-			os.Exit(1)
 		}
 		os.Exit(runBytecodeArtifact(prog, content, programArgs, executionPolicy, parseAllowedCaps(*allowCaps), *receiptPath))
 	}
@@ -1224,6 +1221,7 @@ func runArtifact() {
 	maxRequest := runFlags.Int("max-request-bytes", vm.DefaultLimits.MaxRequestBodyBytes, "HTTP route request body ceiling in bytes for parse_json")
 	accessLog := runFlags.Bool("access-log", false, "write one access line per HTTP request to stderr")
 	listenHost := runFlags.String("listen-host", "", "HTTP listen IP literal (default all interfaces)")
+	ephemeralHTTPListener := runFlags.Bool("ephemeral-http-listener", false, "bind HTTP server to an OS-assigned port on an explicit loopback IP")
 	timingLog := runFlags.Bool("timing-log", false, "diagnostic: write per-request timing and slow store-write timing lines to stderr")
 	deadline := runFlags.String("deadline", "", "optional positive wall-clock duration (e.g. 5s)")
 
@@ -1244,6 +1242,24 @@ func runArtifact() {
 		os.Exit(1)
 	}
 
+	targetVal := strings.ToLower(strings.TrimSpace(*target))
+	if *ephemeralHTTPListener {
+		switch {
+		case targetVal != "bytecode" && targetVal != "bc":
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener requires bytecode target")
+			os.Exit(2)
+		case !net.ParseIP(*listenHost).IsLoopback():
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener requires an explicit loopback --listen-host IP literal")
+			os.Exit(2)
+		case *replay != "":
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener is incompatible with --replay")
+			os.Exit(2)
+		case *receiptPath != "":
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener is incompatible with --receipt")
+			os.Exit(2)
+		}
+	}
+
 	inputFile := runFlags.Arg(0)
 	var programArgs []string
 	if runFlags.NArg() > 1 {
@@ -1258,19 +1274,42 @@ func runArtifact() {
 
 	if *maxInst <= 0 {
 		fmt.Fprintln(os.Stderr, "-max-instructions must be greater than zero")
-		os.Exit(1)
+		os.Exit(2)
 	}
 
 	if *maxCallDepth <= 0 {
 		fmt.Fprintln(os.Stderr, "-max-call-depth must be greater than zero")
-		os.Exit(1)
+		os.Exit(2)
 	}
 	if *maxStartupInst < 0 {
 		fmt.Fprintln(os.Stderr, "-max-startup-instructions must not be negative")
-		os.Exit(1)
+		os.Exit(2)
 	}
 
-	targetVal := strings.ToLower(strings.TrimSpace(*target))
+	var executionPolicy vm.ExecutionPolicy
+	switch targetVal {
+	case "interpreter", "run", "bytecode", "bc":
+		// The interpreter accepts the run flags but only bytecode uses the
+		// execution policy. Validate resource values before either target runs.
+		host := *listenHost
+		if targetVal == "interpreter" || targetVal == "run" {
+			host = ""
+		}
+		var policyErr error
+		executionPolicy, policyErr = configureBytecodeExecutionPolicy(
+			runFlags,
+			*maxInst, *maxStartupInst, *maxCallDepth,
+			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline,
+			*maxProcesses, *maxExecMillis,
+			*maxEventInst, *maxEventMemory, *maxStateBytes,
+			host, *accessLog, *timingLog,
+		)
+		if policyErr != nil {
+			fmt.Fprintln(os.Stderr, policyErr)
+			os.Exit(2)
+		}
+	}
+
 	switch targetVal {
 	case "interpreter", "run":
 		if *receiptPath != "" {
@@ -1283,18 +1322,7 @@ func runArtifact() {
 		os.Exit(vm.Interpret(root, programArgs, parseAllowedCaps(*allowCaps), os.Stdin, os.Stdout, os.Stderr))
 
 	case "bytecode", "bc":
-		executionPolicy, policyErr := configureBytecodeExecutionPolicy(
-			runFlags,
-			*maxInst, *maxStartupInst, *maxCallDepth,
-			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline,
-			*maxProcesses, *maxExecMillis,
-			*maxEventInst, *maxEventMemory, *maxStateBytes,
-			*listenHost, *accessLog, *timingLog,
-		)
-		if policyErr != nil {
-			fmt.Fprintln(os.Stderr, policyErr)
-			os.Exit(2) // usage error: an invalid resource flag value
-		}
+		executionPolicy.Limits.EphemeralHTTPListener = *ephemeralHTTPListener
 		executionPolicy.Limits.TerminalReplay = *replay
 		switch *color {
 		case "auto", "always", "never":
@@ -1339,7 +1367,15 @@ func printRequiredCapabilities(content []byte) {
 	if err != nil {
 		ast.ReportError(fmt.Sprintf("Cannot parse bytecode: %v", err), 0, 0)
 	}
-	data, err := json.Marshal(bytecode.RequiredCapabilities(prog))
+	// Successful validation guarantees the HFBC magic and format fields are present.
+	report := struct {
+		bytecode.Report
+		HFBCFormat string `json:"hfbc_format"`
+	}{
+		Report:     bytecode.RequiredCapabilities(prog),
+		HFBCFormat: strconv.FormatUint(uint64(binary.LittleEndian.Uint32(content[4:8])), 10),
+	}
+	data, err := json.Marshal(report)
 	if err != nil {
 		ast.ReportError(err.Error(), 0, 0)
 	}
@@ -1373,6 +1409,8 @@ func inspectArtifact() {
 	printRequiredCapabilities(data)
 }
 
+var errInvalidListenHost = errors.New("--listen-host must be an IP literal")
+
 func configureBytecodeExecutionPolicy(
 	fs *flag.FlagSet,
 	maxInst, maxStartupInst, maxCallDepth, maxMemory, maxFetch, maxExec, maxRequest int,
@@ -1403,7 +1441,7 @@ func configureBytecodeExecutionPolicy(
 		return policy, err
 	}
 	if listenHost != "" && net.ParseIP(listenHost) == nil {
-		return policy, fmt.Errorf("--listen-host must be an IP literal")
+		return policy, errInvalidListenHost
 	}
 	policy.Limits.HTTPListenHost = listenHost
 	policy.Limits.LogRequests = accessLog
@@ -1823,7 +1861,7 @@ var interopCommands = []interopCommand{
 	{Path: []string{"build"}, Flags: []string{"-o", "--profile", "--target", "--host", "--tests", "--inline-module", "--module"}},
 	{Path: []string{"run"}, Flags: []string{
 		"--receipt", "--target", "--allow-caps", "--max-instructions", "--max-startup-instructions", "--max-call-depth", "--max-memory-bytes",
-		"--max-fetch-bytes", "--max-exec-output-bytes", "--max-processes", "--max-exec-millis", "--max-event-instructions", "--max-event-memory-bytes", "--max-state-bytes", "--replay", "--color", "--max-request-bytes", "--access-log", "--timing-log", "--listen-host",
+		"--max-fetch-bytes", "--max-exec-output-bytes", "--max-processes", "--max-exec-millis", "--max-event-instructions", "--max-event-memory-bytes", "--max-state-bytes", "--replay", "--color", "--max-request-bytes", "--access-log", "--timing-log", "--listen-host", "--ephemeral-http-listener",
 		"--deadline",
 	}, Emits: []string{"howlframe.receipt/v0"}},
 	{Path: []string{"version"}, Flags: []string{}},

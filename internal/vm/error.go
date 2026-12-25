@@ -105,7 +105,9 @@ type VMLimits struct {
 	// LogRequests (runner flag --access-log) writes one access line per HTTP request to stderr.
 	// HTTPListenHost is a runner-owned IP literal; empty preserves all-interface binding.
 	HTTPListenHost string
-	LogRequests    bool
+	// EphemeralHTTPListener selects an OS-assigned port on the configured loopback IP.
+	EphemeralHTTPListener bool
+	LogRequests           bool
 	// LogTiming writes diagnostic-only request/store timing; it never changes authority.
 	LogTiming          bool
 	MaxExecOutputBytes int
