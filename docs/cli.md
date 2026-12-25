@@ -37,6 +37,7 @@ Executes a compiled HowlFrame bytecode artifact, or compiles and runs a `.howl` 
 * `--max-request-bytes` : Positive ceiling in bytes for an HTTP route's request body (default `1048576`, 1 MiB). Reading a larger body with `(req_body req)` or `parse_json` over `req.body` raises a catchable `LIMIT_EXCEEDED`, so an application can answer `413`. Zero, negative and non-numeric values exit with status 2.
 * HTTP servers started by `run` always apply these connection timeouts: 10 s to read request headers, 30 s to read the whole request (serial handlers receive a read error if they consume a truncated/stalled upload; partial bytes are never supplied as complete JSON), 120 s idle. A handler may run longer than that; only reading the request is bounded.
 * `--listen-host` : HTTP listen IP literal, such as `127.0.0.1` or `::1`. The default empty value binds all interfaces. Hostnames and host:port strings are rejected with exit 2. This runner-owned restriction also applies to `port_available`.
+* `--ephemeral-http-listener` : Opt in to an OS-assigned HTTP port when running source or a compiled artifact with `howlframe run --target bytecode` (the default) or `--target bc`. Requires an explicit loopback IP literal in `--listen-host`, such as `127.0.0.1` or `::1`, and a valid application port in 1..65535. Other hosts, other run targets, nonempty `--replay` and `--receipt` are rejected with exit 2. Legacy runners and builds do not accept this runner option. The `network` grant is still required. After a successful bind, stdout receives `Listening on <address>`, where the address is the actual IP and nonzero port (for IPv6, e.g. `[::1]:49152`). Connect to that address. In ephemeral mode, binding failures produce a runtime `IO_ERROR` without the readiness line. The default configured-port mode continues to print `Listening on <port>` before attempting to bind. The option affects HTTP serving only; `port_available` continues to check its supplied port and host. Connection timeouts are unchanged.
 * `--access-log` : Write one line per HTTP request to stderr: `access method=GET path=/v1/x status=200 duration_ms=3 request_id=<id>`. The path is the request path as sent (percent-encoded, no query string). Off by default. A handler fault always writes a `fault request_id=<id> method=<M> path=<P> error=<text>` line, with or without this flag. See `docs/guides/http_api.md`.
 * `--timing-log` : Diagnostic only, off by default, and it does not change behaviour. It writes one line per HTTP request to stderr, separate from the access line (whose format is unchanged): `timing request_id=<id> method=GET path=/v1/x start_unix_ns=<wall clock> start_mono_ms=<ms> locked_mono_ms=<ms> end_mono_ms=<ms> wait_ms=<ms> handler_ms=<ms> total_ms=<ms>`. The `*_mono_ms` values are monotonic milliseconds since the process started. `locked_mono_ms` is when the route's serial lock was acquired, so `wait_ms` is time spent queued and `handler_ms` is time inside the handler. When a persisted-store write takes 100 ms or more, it also writes `store_timing kind=put|delete bytes=<n> marshal_ms= write_ms= fsync_ms= close_ms= rename_ms= dirsync_ms= total_ms= mono_ms=`. To trace Go garbage collection at the same time, start the runner with `GODEBUG=gctrace=1` in its environment (for example `GODEBUG=gctrace=1 howlframe run --timing-log ...`). The Go runtime then writes one `gc N @<s>s ...` line per collection to stderr, and the `@<s>s` offset can be matched against `*_mono_ms`. This is a Go runtime variable, not a HowlFrame flag. It applies only to the runner process and is never passed to child processes (the process capability strips `GODEBUG`).
 * `--deadline` : Optional positive duration such as `5s` or `100ms`; absent means no wall-clock deadline. Explicit `0s`, negative durations, and invalid durations are rejected. Cancels bytecode fetch, exec, sleep, and model requests and checks between instructions.
@@ -76,6 +77,27 @@ are independent of sealed ExecutionEvidence. See the
 
 These limits also apply to legacy `-run-bc`. The new flags apply to `run` targets `bytecode`/`bc`; AST interpreter memory and deadline behavior is unchanged. Exceeded ceilings produce structured `LIMIT_EXCEEDED`. Blocking `read_line` and HTTP serving are not cancelled by the deadline; print output remains uncapped.
 
+
+### Ephemeral loopback HTTP listeners
+
+Run an existing HTTP application without changing its source port:
+
+```bash
+howlframe run --allow-caps network --listen-host 127.0.0.1 --ephemeral-http-listener examples/hello.howl
+```
+
+Use the address printed on stdout to make HTTP requests. Stop the server
+with Ctrl-C when finished. To run the compiled artifact instead, from the
+repository root:
+
+```bash
+artifact_dir=$(mktemp -d)
+howlframe build examples/hello.howl -o "$artifact_dir/hello.hfbc"
+howlframe run --allow-caps network --listen-host 127.0.0.1 --ephemeral-http-listener "$artifact_dir/hello.hfbc"
+```
+
+Each running instance owns its listener and receives a distinct port when
+bound concurrently to the same loopback IP.
 
 ### Sizing budgets for large inputs
 
