@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/howlcipher/howlframe/internal/bytecode"
 	"github.com/howlcipher/howlframe/internal/vm"
 )
 
@@ -67,19 +66,10 @@ func TestReceiptCLI(t *testing.T) {
 				if r.Schema != "howlframe.receipt/v0" || r.CompilerVersion != Version || r.Exit.Code != code {
 					t.Fatalf("receipt %s", raw)
 				}
-				canonical := artifactBytes
-				if filepath.Ext(mode.input) == ".howl" {
-					prog, err := bytecode.ReadArtifact(bytes.NewReader(artifactBytes))
-					if err != nil {
-						t.Fatal(err)
-					}
-					var b bytes.Buffer
-					if err := bytecode.WriteArtifact(&b, prog); err != nil {
-						t.Fatal(err)
-					}
-					canonical = b.Bytes()
-				}
-				if r.ArtifactSHA256 != fmt.Sprintf("%x", sha256.Sum256(canonical)) {
+				// Source runs serialize the same compiler output as the CLI build.
+				// Re-encoding here would use the test process's gob type IDs,
+				// which depend on previously encoded types (including legacy HFBC).
+				if r.ArtifactSHA256 != fmt.Sprintf("%x", sha256.Sum256(artifactBytes)) {
 					t.Fatalf("wrong artifact hash: %s", raw)
 				}
 				if tc.errorCode != "" && (r.Exit.Error == nil || r.Exit.Error.Code != tc.errorCode) {

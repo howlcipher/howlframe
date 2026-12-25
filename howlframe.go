@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -1366,7 +1367,15 @@ func printRequiredCapabilities(content []byte) {
 	if err != nil {
 		ast.ReportError(fmt.Sprintf("Cannot parse bytecode: %v", err), 0, 0)
 	}
-	data, err := json.Marshal(bytecode.RequiredCapabilities(prog))
+	// Successful validation guarantees the HFBC magic and format fields are present.
+	report := struct {
+		bytecode.Report
+		HFBCFormat string `json:"hfbc_format"`
+	}{
+		Report:     bytecode.RequiredCapabilities(prog),
+		HFBCFormat: strconv.FormatUint(uint64(binary.LittleEndian.Uint32(content[4:8])), 10),
+	}
+	data, err := json.Marshal(report)
 	if err != nil {
 		ast.ReportError(err.Error(), 0, 0)
 	}
