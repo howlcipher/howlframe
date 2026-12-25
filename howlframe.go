@@ -1221,6 +1221,7 @@ func runArtifact() {
 	maxRequest := runFlags.Int("max-request-bytes", vm.DefaultLimits.MaxRequestBodyBytes, "HTTP route request body ceiling in bytes for parse_json")
 	accessLog := runFlags.Bool("access-log", false, "write one access line per HTTP request to stderr")
 	listenHost := runFlags.String("listen-host", "", "HTTP listen IP literal (default all interfaces)")
+	ephemeralHTTPListener := runFlags.Bool("ephemeral-http-listener", false, "bind HTTP server to an OS-assigned port on an explicit loopback IP")
 	timingLog := runFlags.Bool("timing-log", false, "diagnostic: write per-request timing and slow store-write timing lines to stderr")
 	deadline := runFlags.String("deadline", "", "optional positive wall-clock duration (e.g. 5s)")
 
@@ -1239,6 +1240,24 @@ func runArtifact() {
 		fmt.Fprintln(os.Stderr, "flag needs an argument: --target")
 		runFlags.Usage()
 		os.Exit(1)
+	}
+
+	targetVal := strings.ToLower(strings.TrimSpace(*target))
+	if *ephemeralHTTPListener {
+		switch {
+		case targetVal != "bytecode" && targetVal != "bc":
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener requires bytecode target")
+			os.Exit(2)
+		case !net.ParseIP(*listenHost).IsLoopback():
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener requires an explicit loopback --listen-host IP literal")
+			os.Exit(2)
+		case *replay != "":
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener is incompatible with --replay")
+			os.Exit(2)
+		case *receiptPath != "":
+			fmt.Fprintln(os.Stderr, "--ephemeral-http-listener is incompatible with --receipt")
+			os.Exit(2)
+		}
 	}
 
 	inputFile := runFlags.Arg(0)
@@ -1267,7 +1286,6 @@ func runArtifact() {
 		os.Exit(2)
 	}
 
-	targetVal := strings.ToLower(strings.TrimSpace(*target))
 	var executionPolicy vm.ExecutionPolicy
 	switch targetVal {
 	case "interpreter", "run", "bytecode", "bc":
@@ -1304,6 +1322,7 @@ func runArtifact() {
 		os.Exit(vm.Interpret(root, programArgs, parseAllowedCaps(*allowCaps), os.Stdin, os.Stdout, os.Stderr))
 
 	case "bytecode", "bc":
+		executionPolicy.Limits.EphemeralHTTPListener = *ephemeralHTTPListener
 		executionPolicy.Limits.TerminalReplay = *replay
 		switch *color {
 		case "auto", "always", "never":
@@ -1842,7 +1861,7 @@ var interopCommands = []interopCommand{
 	{Path: []string{"build"}, Flags: []string{"-o", "--profile", "--target", "--host", "--tests", "--inline-module", "--module"}},
 	{Path: []string{"run"}, Flags: []string{
 		"--receipt", "--target", "--allow-caps", "--max-instructions", "--max-startup-instructions", "--max-call-depth", "--max-memory-bytes",
-		"--max-fetch-bytes", "--max-exec-output-bytes", "--max-processes", "--max-exec-millis", "--max-event-instructions", "--max-event-memory-bytes", "--max-state-bytes", "--replay", "--color", "--max-request-bytes", "--access-log", "--timing-log", "--listen-host",
+		"--max-fetch-bytes", "--max-exec-output-bytes", "--max-processes", "--max-exec-millis", "--max-event-instructions", "--max-event-memory-bytes", "--max-state-bytes", "--replay", "--color", "--max-request-bytes", "--access-log", "--timing-log", "--listen-host", "--ephemeral-http-listener",
 		"--deadline",
 	}, Emits: []string{"howlframe.receipt/v0"}},
 	{Path: []string{"version"}, Flags: []string{}},
