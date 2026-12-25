@@ -340,7 +340,10 @@ where `<port>` is the actual allocated port. Use that address for requests.
 The runner option also works with compiled `.hfbc` artifacts, requires an
 explicit loopback IP and the bytecode target, and still requires network
 authority and a valid application port in the range 1..65535.
-See [CLI options](docs/cli.md#howlframe-run) for restrictions.
+See [CLI options](docs/cli.md#howlframe-run) for restrictions. The task and status
+API integration tests use this runner option on Unix to start independent servers from
+their ordinary compiled artifacts, including when a configured application port
+is already occupied. These tests use Unix process groups for bounded subprocess cleanup.
 
 To run the example as generated Go instead:
 

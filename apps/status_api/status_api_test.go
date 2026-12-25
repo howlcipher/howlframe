@@ -1,3 +1,5 @@
+//go:build unix
+
 package status_api_test
 
 import (
@@ -6,9 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
+
+	"github.com/howlcipher/howlframe/internal/testutil"
 )
 
 func TestStatusAPI(t *testing.T) {
@@ -20,38 +22,16 @@ func TestStatusAPI(t *testing.T) {
 		t.Fatalf("failed to compile: %v", err)
 	}
 
-	// Start server
-	cmd = exec.Command("go", "run", "../../howlframe.go", "-run-bc", "-allow-caps", "network,environment", artifact)
-	cmd.Dir = "."
-	cmd.Env = append(cmd.Environ(), "REQUIRED_ENV=yes", "PUBLIC_CONFIG=foo")
+	env := []string{"REQUIRED_ENV=yes", "PUBLIC_CONFIG=foo"}
+	t.Run("configured_port_occupied", func(t *testing.T) {
+		occupied := testutil.CompileWithOccupiedPort(t, ".", "status_api.howl", "network,environment", env)
+		testutil.StartAppServer(t, ".", occupied, "network,environment", "GET", "/health", env)
+	})
 
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	errPipe, _ := cmd.StderrPipe()
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("failed to start: %v", err)
-	}
-
-	errc := make(chan error, 1)
-	go func() {
-		errc <- cmd.Wait()
-	}()
-
-	defer func() {
-		http.DefaultClient.CloseIdleConnections()
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-errc
-	}()
-
-	// Wait for start, but fail fast if it exits
-	timeout := time.After(2 * time.Second)
-	select {
-	case err := <-errc:
-		t.Fatalf("server process exited prematurely: %v", err)
-	case <-timeout:
-	}
+	baseURL := testutil.StartAppServer(t, ".", artifact, "network,environment", "GET", "/health", env)
 
 	// Test endpoints
-	resp, err := http.Get("http://localhost:8090/health")
+	resp, err := http.Get(baseURL + "/health")
 	if err != nil {
 		t.Fatalf("health request failed: %v", err)
 	}
@@ -61,7 +41,7 @@ func TestStatusAPI(t *testing.T) {
 		t.Errorf("health unexpected: %s", b)
 	}
 
-	resp, err = http.Get("http://localhost:8090/ready")
+	resp, err = http.Get(baseURL + "/ready")
 	if err != nil {
 		t.Fatalf("ready request failed: %v", err)
 	}
@@ -71,7 +51,7 @@ func TestStatusAPI(t *testing.T) {
 		t.Errorf("ready unexpected: %s", b)
 	}
 
-	resp, err = http.Get("http://localhost:8090/config")
+	resp, err = http.Get(baseURL + "/config")
 	if err != nil {
 		t.Fatalf("config request failed: %v", err)
 	}
@@ -88,6 +68,4 @@ func TestStatusAPI(t *testing.T) {
 	if !strings.Contains(string(out), "capability denied: network") {
 		t.Errorf("expected network denied, got: %s", out)
 	}
-
-	_ = errPipe
 }
