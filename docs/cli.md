@@ -93,7 +93,7 @@ howlframe run --allow-caps filesystem:read=./data \
 ## `howlframe inspect`
 Usage: `howlframe inspect (--caps | --report) <artifact.hfbc>`
 
-With `--caps`, reports without executing anything the capabilities a compiled artifact requires and the instruction sites that need them, as compact JSON, for example `{"capabilities":["filesystem"],"sites":[{"function":"main","index":1,"opcode":"READ_FILE","capability":"filesystem","reason":"opcode registry"}]}`. With `--report`, validates the `.hfbc` container header and structural bytecode invariants and emits one `howlframe.verification_report/v0` JSON report (marking source-only checks `skipped` and `partial: true`). It reads `.hfbc` artifacts only; build source first.
+With `--caps`, reports without executing anything the capabilities a compiled artifact requires and the instruction sites that need them, as compact JSON, for example `{"capabilities":["filesystem"],"sites":[{"function":"main","index":2,"opcode":"WRITE_FILE","capability":"filesystem","reason":"opcode registry"}],"hfbc_format":"2"}`. The string `hfbc_format` identifies the inspected artifact envelope (`"1"` or `"2"`). Invalid artifacts produce a diagnostic and exit with status 1. With `--report`, validates the `.hfbc` container header and structural bytecode invariants and emits one `howlframe.verification_report/v0` JSON report (marking source-only checks `skipped` and `partial: true`). It reads `.hfbc` artifacts only; build source first.
 
 ## `howlframe version`
 Usage: `howlframe version`
