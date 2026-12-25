@@ -25,13 +25,22 @@ var (
 )
 
 func ReportError(reason string, line, column int) {
+	reportError(reason, line, column, 1)
+}
+
+// ReportUsageError preserves the structured diagnostic for invalid CLI usage.
+func ReportUsageError(reason string, line, column int) {
+	reportError(reason, line, column, 2)
+}
+
+func reportError(reason string, line, column, code int) {
 	errOut := ErrorOutput{Reason: reason, Line: line, Column: column}
 	if captureErrors.Load() {
 		panic(reportedError{out: errOut})
 	}
 	b, _ := json.Marshal(errOut)
 	fmt.Println(string(b))
-	os.Exit(1)
+	os.Exit(code)
 }
 
 // RunCatchingErrors executes fn while intercepting ast.ReportError calls instead

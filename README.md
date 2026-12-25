@@ -551,6 +551,8 @@ go run howlframe.go -run-bc --max-instructions 1000000 /tmp/test_store_bytecode.
 
 The ceiling is the maximum number of VM instructions allowed. A program that needs exactly the configured count succeeds; the next attempted instruction fails before dispatch with structured `LIMIT_EXCEEDED`. Zero, negative, malformed, and overflowed values are rejected before bytecode execution. There is no unlimited value.
 
+Invalid resource limit flag values exit with status `2` on `howlframe run` and legacy `-run-bc`. The modern interpreter targets also validate these values. Legacy `-run` reports invalid resource limit values with status `2` and continues to refuse valid bytecode resource limit flags. The existing diagnostic formats are retained. Runtime resource exhaustion continues to exit with status `1`. The `--max-startup-instructions` and `--max-exec-millis` flags accept zero as their documented sentinel values; the other numeric limits require positive values, and a supplied nonempty `--deadline` must be a positive duration.
+
 Execution policy is not HowlFrame source syntax and is not stored in HFIR or the bytecode artifact. Application code cannot raise its own budget. Instruction budget and capabilities are independent: more instructions never grant access to external resources.
 
 ## Capability Security
