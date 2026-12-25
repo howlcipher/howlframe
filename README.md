@@ -309,10 +309,24 @@ HowlFrame programs use one root form:
 Run it:
 
 ```bash
-go run howlframe.go examples/hello.howl
+go run howlframe.go run --allow-caps network examples/hello.howl
 ```
 
-This serves the program from the bytecode VM. To run it as generated Go instead:
+Stop the server with Ctrl-C when finished. To run the same source on an OS-assigned loopback port, for example in
+concurrent integration tests:
+
+```bash
+go run howlframe.go run --allow-caps network --listen-host 127.0.0.1 --ephemeral-http-listener examples/hello.howl
+```
+
+After the bind succeeds, stdout contains `Listening on 127.0.0.1:<port>`,
+where `<port>` is the actual allocated port. Use that address for requests.
+The runner option also works with compiled `.hfbc` artifacts, requires an
+explicit loopback IP and the bytecode target, and still requires network
+authority and a valid application port in the range 1..65535.
+See [CLI options](docs/cli.md#howlframe-run) for restrictions.
+
+To run the example as generated Go instead:
 
 ```bash
 go run howlframe.go build examples/hello.howl --target go

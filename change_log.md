@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Add the bytecode runner option `--ephemeral-http-listener` for OS-assigned HTTP ports on an explicit loopback IP. Source and artifact execution report the actual bound address on stdout after binding, while retaining network capability enforcement and HTTP timeouts. The default readiness message `Listening on <port>` also now appears only after a successful bind.
+
 * Return exit status `2` for invalid resource limit flags across modern run targets and legacy runners (issue #236), preserving existing diagnostic formats and runtime failure status.
 
 * Read planning state with `howlproject roadmap` (HowlProject 1.3.0) in the contributor guide and the next-item prompt.

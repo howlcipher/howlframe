@@ -396,3 +396,28 @@ func TestFileStoreEmptyFileAndAtomicWrite(t *testing.T) {
 		t.Fatalf("writing into a missing directory must fail")
 	}
 }
+
+func TestEphemeralHTTPListenerPolicyFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, port, want string
+	}{
+		{"wildcard host", "0.0.0.0", "8080", "loopback"},
+		{"missing host", "", "8080", "loopback"},
+		{"literal zero", "127.0.0.1", "0", "1..65535"},
+		{"literal too large", "127.0.0.1", "65536", "1..65535"},
+		{"dynamic zero", "127.0.0.1", "(+ 0 0)", "1..65535"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, prog := parseAndCompile(t, fmt.Sprintf(`(http_server %s (route "/" (lambda (req) (res 200 "text/plain" "ok"))))`, tc.port))
+			policy := DefaultExecutionPolicy()
+			policy.Limits.HTTPListenHost = tc.host
+			policy.Limits.EphemeralHTTPListener = true
+			var out, errOut bytes.Buffer
+			evidence := RunBytecodeWithEvidence(prog, nil, policy, []capability.Capability{capability.Network}, strings.NewReader(""), &out, &errOut, 0)
+			failure := evidence.RuntimeFailure
+			if failure == nil || failure.Code != "RUNTIME_ERROR" || out.Len() != 0 || !strings.Contains(failure.Message, tc.want) {
+				t.Fatalf("failure=%+v stdout=%q stderr=%q", failure, out.String(), errOut.String())
+			}
+		})
+	}
+}

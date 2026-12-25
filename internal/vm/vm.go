@@ -3176,18 +3176,38 @@ func (vm *BCVM) run(insts []bytecode.BCInstruction, env *BcEnv) any {
 			if !ok {
 				panic(NewRuntimeError("TYPE_ERROR", "main", ip, inst.Op, "http_server_serve expected string port, got %T", portAny))
 			}
-			fmt.Fprintln(vm.Out, "Listening on "+port)
+			listenPort := port
+			if vm.Limits.EphemeralHTTPListener {
+				// Validate the application port before substituting the runner port.
+				n, err := strconv.Atoi(port)
+				if err != nil || n < 1 || n > 65535 {
+					panic(NewRuntimeError("RUNTIME_ERROR", "main", ip, inst.Op, "http_server port must be an integer 1..65535"))
+				}
+				if !net.ParseIP(vm.Limits.HTTPListenHost).IsLoopback() {
+					panic(NewRuntimeError("RUNTIME_ERROR", "main", ip, inst.Op, "ephemeral HTTP listener requires a loopback IP literal"))
+				}
+				listenPort = "0"
+			}
 			// Timeouts keep a stalled client from holding a connection (and, with
 			// (serialize_requests), the handler lock) forever.
 			server := &http.Server{
-				Addr:              net.JoinHostPort(vm.Limits.HTTPListenHost, port),
+				Addr:              net.JoinHostPort(vm.Limits.HTTPListenHost, listenPort),
 				Handler:           dispatch,
 				ReadHeaderTimeout: 10 * time.Second,
 				ReadTimeout:       30 * time.Second,
 				IdleTimeout:       120 * time.Second,
 			}
-			err := server.ListenAndServe()
+			listener, err := net.Listen("tcp", server.Addr)
 			if err != nil {
+				panic(NewRuntimeError("IO_ERROR", "main", ip, inst.Op, "http listen failed: %v", err))
+			}
+			defer listener.Close()
+			if vm.Limits.EphemeralHTTPListener {
+				fmt.Fprintln(vm.Out, "Listening on "+listener.Addr().String())
+			} else {
+				fmt.Fprintln(vm.Out, "Listening on "+port)
+			}
+			if err := server.Serve(listener); err != nil {
 				panic(NewRuntimeError("IO_ERROR", "main", ip, inst.Op, "http listen failed: %v", err))
 			}
 		case bytecode.OpHttpReqMethod:
