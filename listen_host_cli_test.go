@@ -347,7 +347,7 @@ func TestEphemeralListenerPreservesPortAndAuthorityValidation(t *testing.T) {
 	}
 }
 
-func TestHTTPListenerBindFailureDoesNotReportReadiness(t *testing.T) {
+func TestHTTPListenerBindFailureReportsConfiguredPort(t *testing.T) {
 	binary := buildHowlFrameBinaryForTest(t)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -355,9 +355,33 @@ func TestHTTPListenerBindFailureDoesNotReportReadiness(t *testing.T) {
 	}
 	defer listener.Close()
 	port := listener.Addr().(*net.TCPAddr).Port
-	source := mustWriteFile(t, t.TempDir(), "occupied.howl", fmt.Sprintf(`(http_server %d (route "/" (lambda (req) (res 200 "text/plain" "ok"))))`, port))
-	code, output := runEphemeralFailure(t, binary, "run", "--listen-host", "127.0.0.1", "--allow-caps", "network", source)
-	if code != 1 || !strings.Contains(output, "IO_ERROR") || !strings.Contains(output, "http listen failed") || strings.Contains(output, "Listening on ") {
-		t.Fatalf("exit=%d output=%q", code, output)
+	dir := t.TempDir()
+	artifact := buildHFBCArtifact(t, binary, dir, "occupied", fmt.Sprintf(`(http_server %d (route "/" (lambda (req) (res 200 "text/plain" "ok"))))`, port))
+	source := filepath.Join(dir, "occupied.howl")
+	for _, tc := range []struct {
+		mode, input string
+	}{
+		{"run", source},
+		{"run", artifact},
+		{"-run-bc", artifact},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stdout, err := exec.CommandContext(ctx, binary, tc.mode, "--listen-host", "127.0.0.1", "--allow-caps", "network", tc.input).Output()
+		cancel()
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 1 {
+			t.Fatalf("%s %s: want exit 1, got %v stdout=%q", tc.mode, tc.input, err, stdout)
+		}
+		if want := fmt.Sprintf("Listening on %d\n", port); string(stdout) != want {
+			t.Errorf("%s %s: stdout=%q, want %q", tc.mode, tc.input, stdout, want)
+		}
+		var failure struct {
+			Code    string `json:"code"`
+			Opcode  string `json:"opcode"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(exit.Stderr, &failure); err != nil || failure.Code != "IO_ERROR" || failure.Opcode != "HTTP_SERVER_SERVE" || !strings.Contains(failure.Message, "http listen failed") || !strings.Contains(failure.Message, "address already in use") {
+			t.Errorf("%s %s: unexpected stderr=%q, err=%v", tc.mode, tc.input, exit.Stderr, err)
+		}
 	}
 }
