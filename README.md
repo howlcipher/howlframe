@@ -268,6 +268,12 @@ against `wasmtime`. Aggregates (`list`/`dict`), printing, strings, and type
 conversions still fail with an explicit backend error; see improvements.md
 items #73/#74 for that remaining language-surface work.
 
+## Testing
+
+Agent session trust tests explicitly set and verify fixture permissions before
+checking refusal, so public trust directories and keys are tested consistently
+under umasks `0022` and `0077`.
+
 ## Language Roots
 
 HowlFrame programs use one root form:

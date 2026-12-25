@@ -5,6 +5,7 @@
 * Read planning state with `howlproject roadmap` (HowlProject 1.3.0) in the contributor guide and the next-item prompt.
 * Direct contributor and agent planning intake to HowlProject and retain numbered historical references.
 * Define the stable `improvements.md #N` reference contract (`docs/reference/tracker_references.md`), guard it with a repository test, and mark HowlProject canonical placement with `.howlproject`. Diagnostic wording and the historical ledger are unchanged.
+* Fix agent session trust fixtures to set and verify public permissions independently of the inherited umask.
 
 ## v0.4.0 (prepared 2026-11-27; not yet tagged)
 

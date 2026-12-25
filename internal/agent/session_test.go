@@ -188,11 +188,40 @@ func TestSessionUnsafePathsAndTrustModes(t *testing.T) {
 				os.Symlink(root, bundle)
 			case "trust-link":
 				os.Symlink(root, trust)
-			case "public-trust":
-				os.Mkdir(trust, 0755)
-			case "public-key":
-				os.Mkdir(trust, 0700)
-				os.WriteFile(filepath.Join(trust, "key"), make([]byte, 32), 0644)
+			case "public-trust", "public-key":
+				trustMode := os.FileMode(0755)
+				if kind == "public-key" {
+					trustMode = 0700
+				}
+				if err := os.Mkdir(trust, trustMode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(trust, trustMode); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(trust)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != trustMode {
+					t.Fatalf("trust directory permissions = %04o, want %04o", info.Mode().Perm(), trustMode)
+				}
+				if kind == "public-key" {
+					key := filepath.Join(trust, "key")
+					if err := os.WriteFile(key, make([]byte, 32), 0644); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(key, 0644); err != nil {
+						t.Fatal(err)
+					}
+					info, err := os.Stat(key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.Mode().Perm() != 0644 {
+						t.Fatalf("key permissions = %04o, want 0644", info.Mode().Perm())
+					}
+				}
 			case "source-link":
 				os.Remove(filepath.Join(root, "main.howl"))
 				os.Symlink("go.sum", filepath.Join(root, "main.howl"))
