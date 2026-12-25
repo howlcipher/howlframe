@@ -323,8 +323,10 @@ Run it:
 go run howlframe.go run --allow-caps network examples/hello.howl
 ```
 
-Stop the server with Ctrl-C when finished. To run the same source on an OS-assigned loopback port, for example in
-concurrent integration tests:
+The default runner prints `Listening on <port>` before attempting to bind the
+configured port. Stop the server with Ctrl-C when finished. To run the same
+source on an OS-assigned loopback port, for example in concurrent integration
+tests:
 
 ```bash
 go run howlframe.go run --allow-caps network --listen-host 127.0.0.1 --ephemeral-http-listener examples/hello.howl
