@@ -33,7 +33,10 @@ func flagsDefinedIn(t *testing.T, file *ast.File, fn string, pkgLevel bool) []st
 			if !ok {
 				return true
 			}
+			nameIndex := 0
 			switch sel.Sel.Name {
+			case "Var":
+				nameIndex = 1
 			case "String", "Bool", "Int", "Int64", "Duration", "Float64", "Uint":
 			default:
 				return true
@@ -42,7 +45,10 @@ func flagsDefinedIn(t *testing.T, file *ast.File, fn string, pkgLevel bool) []st
 			if !ok || (recv.Name == "flag") != pkgLevel {
 				return true
 			}
-			lit, ok := call.Args[0].(*ast.BasicLit)
+			if len(call.Args) <= nameIndex {
+				return true
+			}
+			lit, ok := call.Args[nameIndex].(*ast.BasicLit)
 			if !ok || lit.Kind != token.STRING {
 				return true
 			}

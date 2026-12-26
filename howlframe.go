@@ -87,6 +87,8 @@ func main() {
 	listenHost := flag.String("listen-host", "", "HTTP listen IP literal (default all interfaces)")
 	timingLog := flag.Bool("timing-log", false, "diagnostic: write per-request timing and slow store-write timing lines to stderr")
 	deadline := flag.String("deadline", "", "optional positive wall-clock duration (e.g. 5s)")
+	var adapterPolicy vm.ExecutionPolicy
+	flag.Var(vm.AdapterDeadlineFlag{Policy: &adapterPolicy}, "adapter-deadline", "runner-owned model-adapter budget (positive duration, maximum 30s)")
 	validateMode := flag.Bool("validate", false, "run lexer, parser, and semantic checker without transpiling")
 	maskPlan := flag.Bool("mask-plan", false, "print the deterministic constrained-decoding mask plan and exit")
 	optimizationPlan := flag.Bool("optimization-plan", false, "print the deterministic compile-time optimization plan and exit")
@@ -101,7 +103,7 @@ func main() {
 		executionPolicy, policyErr = configureBytecodeExecutionPolicy(
 			flag.CommandLine,
 			*maxInstructions, *maxStartupInst, *maxCallDepth,
-			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline,
+			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline, adapterPolicy.AdapterDeadline,
 			*maxProcesses, *maxExecMillis,
 			*maxEventInst, *maxEventMemory, *maxStateBytes,
 			*listenHost, *accessLog, *timingLog,
@@ -1179,7 +1181,7 @@ var runOnlyFlags = []string{
 	"max-instructions", "max-startup-instructions", "max-call-depth", "max-memory-bytes", "max-fetch-bytes",
 	"max-exec-output-bytes", "max-processes", "max-exec-millis", "max-event-instructions",
 	"max-event-memory-bytes", "max-state-bytes", "max-request-bytes", "access-log", "listen-host",
-	"timing-log", "deadline", "allow-caps",
+	"timing-log", "deadline", "adapter-deadline", "allow-caps",
 }
 
 // startupInstructionLimit resolves the startup ceiling for HTTP server programs:
@@ -1224,6 +1226,8 @@ func runArtifact() {
 	ephemeralHTTPListener := runFlags.Bool("ephemeral-http-listener", false, "bind HTTP server to an OS-assigned port on an explicit loopback IP")
 	timingLog := runFlags.Bool("timing-log", false, "diagnostic: write per-request timing and slow store-write timing lines to stderr")
 	deadline := runFlags.String("deadline", "", "optional positive wall-clock duration (e.g. 5s)")
+	var adapterPolicy vm.ExecutionPolicy
+	runFlags.Var(vm.AdapterDeadlineFlag{Policy: &adapterPolicy}, "adapter-deadline", "runner-owned model-adapter budget (positive duration, maximum 30s)")
 
 	runFlags.Usage = func() {
 		fmt.Println("Usage: howlframe run [options] <artifact-or-source> [-- arguments...]")
@@ -1299,7 +1303,7 @@ func runArtifact() {
 		executionPolicy, policyErr = configureBytecodeExecutionPolicy(
 			runFlags,
 			*maxInst, *maxStartupInst, *maxCallDepth,
-			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline,
+			*maxMemory, *maxFetch, *maxExec, *maxRequest, *deadline, adapterPolicy.AdapterDeadline,
 			*maxProcesses, *maxExecMillis,
 			*maxEventInst, *maxEventMemory, *maxStateBytes,
 			host, *accessLog, *timingLog,
@@ -1312,6 +1316,10 @@ func runArtifact() {
 
 	switch targetVal {
 	case "interpreter", "run":
+		if adapterPolicy.AdapterDeadline != 0 {
+			fmt.Fprintln(os.Stderr, "--adapter-deadline requires bytecode target")
+			os.Exit(2)
+		}
 		if *receiptPath != "" {
 			fmt.Fprintln(os.Stderr, "--receipt requires bytecode target; interpreter receipts are unsupported")
 			os.Exit(1)
@@ -1415,6 +1423,7 @@ func configureBytecodeExecutionPolicy(
 	fs *flag.FlagSet,
 	maxInst, maxStartupInst, maxCallDepth, maxMemory, maxFetch, maxExec, maxRequest int,
 	deadline string,
+	adapterDeadline time.Duration,
 	maxProcesses, maxExecMillis, maxEventInst, maxEventMemory, maxStateBytes int,
 	listenHost string,
 	accessLog, timingLog bool,
@@ -1432,6 +1441,7 @@ func configureBytecodeExecutionPolicy(
 	if maxStartupInst < 0 {
 		return policy, fmt.Errorf("-max-startup-instructions must not be negative")
 	}
+	policy.AdapterDeadline = adapterDeadline
 	policy.Limits.MaxInstructions = maxInst
 	policy.Limits.MaxStartupInstructions = startupInstructionLimit(fs, maxStartupInst)
 	if err := applyEventLimits(&policy, maxEventInst, maxEventMemory, maxStateBytes); err != nil {
@@ -1854,7 +1864,7 @@ var interopCommands = []interopCommand{
 		"-required-caps", "-receipt", "-run-bc", "-allow-caps", "-max-instructions", "-max-startup-instructions", "-max-call-depth",
 		"-max-memory-bytes", "-max-fetch-bytes", "-max-exec-output-bytes", "-max-processes", "-max-exec-millis",
 		"-max-event-instructions", "-max-event-memory-bytes", "-max-state-bytes", "-max-request-bytes", "-access-log",
-		"-timing-log", "-listen-host", "-deadline", "-validate", "-mask-plan", "-optimization-plan",
+		"-timing-log", "-listen-host", "-deadline", "-adapter-deadline", "-validate", "-mask-plan", "-optimization-plan",
 	}, Emits: []string{"howlframe.receipt/v0"}},
 	{Path: []string{"inspect"}, Flags: []string{"--caps", "--report"}, JSON: true, Emits: []string{verification.ReportSchema}},
 	{Path: []string{"check"}, Flags: []string{"--profile", "--target", "--json"}, JSON: true, Emits: []string{verification.ReportSchema}},
@@ -1862,7 +1872,7 @@ var interopCommands = []interopCommand{
 	{Path: []string{"run"}, Flags: []string{
 		"--receipt", "--target", "--allow-caps", "--max-instructions", "--max-startup-instructions", "--max-call-depth", "--max-memory-bytes",
 		"--max-fetch-bytes", "--max-exec-output-bytes", "--max-processes", "--max-exec-millis", "--max-event-instructions", "--max-event-memory-bytes", "--max-state-bytes", "--replay", "--color", "--max-request-bytes", "--access-log", "--timing-log", "--listen-host", "--ephemeral-http-listener",
-		"--deadline",
+		"--deadline", "--adapter-deadline",
 	}, Emits: []string{"howlframe.receipt/v0"}},
 	{Path: []string{"version"}, Flags: []string{}},
 	{Path: []string{"help"}, Flags: []string{}},
