@@ -5,6 +5,12 @@ import "fmt"
 const maxAdapterDepth = 2048
 const maxAdapterExpansion = 65536
 
+// Bound aggregate expanded work independently of the entry expansion.
+// Issue #174: the depth-512 variable-chain benchmark dropped from about
+// 79.8 MB to 6.3 MB allocated. This tighter budget retains the benchmark
+// chains while limiting aggregate expanded work to one quarter of the old cap.
+const maxAdapterAggregateExpansion = 1024 * 1024
+
 // Only closed scalar expressions are outlined. Variable reads, allocations,
 // control flow and effects retain their original evaluation sites and order.
 func adapterSharedPure(graph *Graph) map[NodeID]string {
@@ -97,12 +103,16 @@ func validateAdapterExpansion(t candidateTransport) *Diagnostic {
 	total := 0
 	for _, fragment := range memo {
 		total += fragment.size
-		if total > 4*1024*1024 {
+		if total > maxAdapterAggregateExpansion {
 			break
 		}
 	}
-	if c.size > maxAdapterExpansion || total > 4*1024*1024 {
+	if c.size > maxAdapterExpansion {
 		d := adapterDiagnostic("HFIR_TRANSPORT_TOO_LARGE", "candidate fragment expansion exceeds 65536 nodes", t.EntryNode)
+		return &d
+	}
+	if total > maxAdapterAggregateExpansion {
+		d := adapterDiagnostic("HFIR_TRANSPORT_TOO_LARGE", "candidate aggregate fragment expansion exceeds 1048576 nodes", t.EntryNode)
 		return &d
 	}
 	return nil
