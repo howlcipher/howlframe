@@ -10,8 +10,10 @@ The compatibility API still returns flattened instruction slices.
 The corrected candidate measured 1,312,896, 2,628,408, and 6,183,888 bytes
 at the same depths (single-iteration measurements). The tests check linear
 local fragment storage, warm-cache isolation, nested control flow and origin
-identity. The adapter's aggregate expansion ceiling is reduced from four
-million to one million nodes.
+identity. The adapter's aggregate expansion ceiling is reduced from 4 Mi to 3 Mi nodes.
+The first full regression rejected the retained 1,500-binding corpus under a
+1 Mi aggregate limit, so the final lower limit preserves that existing contract.
+The direct materialized instruction cap remains 1 Mi.
 
 Independent review reproduced an integer wrap in a compact direct graph that
 could silently omit repeated effects. The correction saturates fragment size

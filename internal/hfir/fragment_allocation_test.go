@@ -90,10 +90,10 @@ func TestFragmentCacheStoresLinearLocalInstructions(t *testing.T) {
 
 func TestAdapterAggregateExpansionBoundary(t *testing.T) {
 	// For this chain the aggregate cost is (depth+3)^2-3.
-	if d := validateAdapterExpansion(blockerDAG(1021, false)); d != nil {
+	if d := validateAdapterExpansion(blockerDAG(1770, false)); d != nil {
 		t.Fatalf("below aggregate limit: %v", d)
 	}
-	if d := validateAdapterExpansion(blockerDAG(1022, false)); d == nil || d.Code != "HFIR_TRANSPORT_TOO_LARGE" {
+	if d := validateAdapterExpansion(blockerDAG(1771, false)); d == nil || d.Code != "HFIR_TRANSPORT_TOO_LARGE" {
 		t.Fatalf("above aggregate limit: %v", d)
 	}
 }

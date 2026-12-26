@@ -7,9 +7,9 @@ const maxAdapterExpansion = 65536
 
 // Bound aggregate expanded work independently of the entry expansion.
 // Issue #174: the depth-512 variable-chain benchmark dropped from about
-// 79.8 MB to 6.3 MB allocated. This tighter budget retains the benchmark
-// chains while limiting aggregate expanded work to one quarter of the old cap.
-const maxAdapterAggregateExpansion = 1024 * 1024
+// 79.8 MB to about 6.2 MB allocated. Reduce the old 4 Mi-node budget by a
+// quarter while retaining the benchmark and existing 1,500-binding corpus.
+const maxAdapterAggregateExpansion = 3 * 1024 * 1024
 
 // Only closed scalar expressions are outlined. Variable reads, allocations,
 // control flow and effects retain their original evaluation sites and order.
@@ -112,7 +112,7 @@ func validateAdapterExpansion(t candidateTransport) *Diagnostic {
 		return &d
 	}
 	if total > maxAdapterAggregateExpansion {
-		d := adapterDiagnostic("HFIR_TRANSPORT_TOO_LARGE", "candidate aggregate fragment expansion exceeds 1048576 nodes", t.EntryNode)
+		d := adapterDiagnostic("HFIR_TRANSPORT_TOO_LARGE", fmt.Sprintf("candidate aggregate fragment expansion exceeds %d nodes", maxAdapterAggregateExpansion), t.EntryNode)
 		return &d
 	}
 	return nil
