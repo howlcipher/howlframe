@@ -244,3 +244,190 @@ func TestFragmentCumulativeMaterializationLimit(t *testing.T) {
 		t.Fatalf("cumulative cap: %v", d)
 	}
 }
+
+// The historical flattened cache interface has a distinct output-size cost.
+// Retain the existing 1,500-binding workload while bounding its cache.
+func TestLegacyFragmentCacheRetainsDeepLetChain(t *testing.T) {
+	graph := NewGraph()
+	value := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: "1"})
+	body := graph.AddNode(&Node{Kind: "print", DataInputs: []DataEdge{{Name: "value", SourceNode: value}}})
+	for i := 0; i < 1500; i++ {
+		body = graph.AddNode(&Node{Kind: "let", Value: fmt.Sprintf("v%d", i), DataInputs: []DataEdge{
+			{Name: "value", SourceNode: value}, {Name: "body", SourceNode: body},
+		}})
+	}
+	graph.EntryNode = graph.AddNode(&Node{Kind: "program", DataInputs: []DataEdge{{Name: "body", SourceNode: body}}})
+	p, cache, _, ds := LowerToBytecodeIncremental(graph, nil)
+	if p == nil || len(ds) != 0 || len(p.Main) != 3002 || len(cache) != len(graph.Nodes) {
+		t.Fatalf("legacy lowering: program present=%v, cache entries=%d, diagnostics=%v", p != nil, len(cache), ds)
+	}
+	if !reflect.DeepEqual(cache[graph.EntryNode], p.Main) {
+		t.Fatal("flattened entry cache does not match the program")
+	}
+	p.Main[0].OpString = "mutated"
+	if cache[graph.EntryNode][0].OpString == "mutated" {
+		t.Fatal("legacy cache aliases the program")
+	}
+}
+
+// A shared graph with no main instructions still has function registration
+// effects. Rebuild them once per compilation even when cached from earlier.
+func TestFragmentMemoizesEmptyRegistrationDAG(t *testing.T) {
+	graph := NewGraph()
+	value := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: "7"})
+	ret := graph.AddNode(&Node{Kind: "return", DataInputs: []DataEdge{{Name: "value", SourceNode: value}}})
+	fn := graph.AddNode(&Node{Kind: "defun", Value: "f", DataInputs: []DataEdge{{Name: "body", SourceNode: ret}}})
+	body := fn
+	for i := 0; i < 60; i++ {
+		body = graph.AddNode(&Node{Kind: "sequence", DataInputs: []DataEdge{
+			{Name: "body", SourceNode: body}, {Name: "body", SourceNode: body},
+		}})
+	}
+	// Unrelated duplicate names must not disable memoization of this DAG.
+	graph.AddNode(&Node{Kind: "defun", Value: "unrelated"})
+	graph.AddNode(&Node{Kind: "defun", Value: "unrelated"})
+	call := graph.AddNode(&Node{Kind: "call", Value: "f"})
+	graph.EntryNode = graph.AddNode(&Node{Kind: "program", DataInputs: []DataEdge{
+		{Name: "body", SourceNode: body}, {Name: "body", SourceNode: call},
+	}})
+	p, cache, count, ds := lowerToBytecode(graph, nil, nil)
+	if p == nil || len(ds) != 0 || p.Functions["f"] == nil || len(p.Main) != 1 || count > len(graph.Nodes) {
+		t.Fatalf("cold registration DAG: program present=%v, lowered=%d, diagnostics=%v", p != nil, count, ds)
+	}
+	warm, _, count, ds := lowerToBytecode(graph, cache, nil)
+	if warm == nil || len(ds) != 0 || warm.Functions["f"] == nil || !reflect.DeepEqual(warm.Main, p.Main) ||
+		!reflect.DeepEqual(warm.Functions["f"].Instructions, p.Functions["f"].Instructions) || count > len(graph.Nodes) {
+		t.Fatalf("warm registration DAG: program present=%v, lowered=%d, diagnostics=%v", warm != nil, count, ds)
+	}
+}
+
+func TestFragmentPreservesDuplicateDefinitionRegistrationOrder(t *testing.T) {
+	graph := NewGraph()
+	define := func(value string) NodeID {
+		literal := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: value})
+		ret := graph.AddNode(&Node{Kind: "return", DataInputs: []DataEdge{{Name: "value", SourceNode: literal}}})
+		return graph.AddNode(&Node{Kind: "defun", Value: "f", DataInputs: []DataEdge{{Name: "body", SourceNode: ret}}})
+	}
+	first, second := define("1"), define("2")
+	hint := graph.AddNode(&Node{Kind: "type_hint"})
+	wrapped := graph.AddNode(&Node{Kind: "sequence", DataInputs: []DataEdge{
+		{Name: "body", SourceNode: first}, {Name: "body", SourceNode: hint},
+	}})
+	call := graph.AddNode(&Node{Kind: "call", Value: "f"})
+	graph.EntryNode = graph.AddNode(&Node{Kind: "program", DataInputs: []DataEdge{
+		{Name: "body", SourceNode: wrapped}, {Name: "body", SourceNode: second},
+		{Name: "body", SourceNode: wrapped}, {Name: "body", SourceNode: call},
+	}})
+	p, _, _, ds := LowerToBytecodeIncremental(graph, map[NodeID][]bytecode.BCInstruction{hint: {}})
+	if p == nil || len(ds) != 0 || p.Functions["f"] == nil {
+		t.Fatalf("definitions: %v", ds)
+	}
+	if got := p.Functions["f"].Instructions[0].ValueOperand; got != int64(1) {
+		t.Fatalf("last registration: %v (%T)", got, got)
+	}
+}
+
+func TestFragmentRebuildsDefinitionBehindConditional(t *testing.T) {
+	graph := NewGraph()
+	condition := graph.AddNode(&Node{Kind: "const", LiteralKind: "BOOL", Value: "true"})
+	value := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: "7"})
+	ret := graph.AddNode(&Node{Kind: "return", DataInputs: []DataEdge{{Name: "value", SourceNode: value}}})
+	fn := graph.AddNode(&Node{Kind: "defun", Value: "f", DataInputs: []DataEdge{{Name: "body", SourceNode: ret}}})
+	branch := graph.AddNode(&Node{Kind: "if", DataInputs: []DataEdge{
+		{Name: "condition", SourceNode: condition}, {Name: "then", SourceNode: fn},
+	}, ControlEdges: []NodeID{condition, fn}})
+	call := graph.AddNode(&Node{Kind: "call", Value: "f"})
+	graph.EntryNode = graph.AddNode(&Node{Kind: "program", DataInputs: []DataEdge{
+		{Name: "body", SourceNode: branch}, {Name: "body", SourceNode: call},
+	}})
+	cold, cache, _, ds := lowerToBytecode(graph, nil, nil)
+	if cold == nil || len(ds) != 0 || cold.Functions["f"] == nil {
+		t.Fatalf("cold: %v", ds)
+	}
+	warm, _, _, ds := lowerToBytecode(graph, cache, nil)
+	if warm == nil || len(ds) != 0 || warm.Functions["f"] == nil ||
+		!reflect.DeepEqual(cold.Main, warm.Main) ||
+		!reflect.DeepEqual(cold.Functions["f"].Instructions, warm.Functions["f"].Instructions) {
+		t.Fatalf("warm conditional: %v", ds)
+	}
+}
+
+func TestFragmentBoundsDuplicateRegistrationReplays(t *testing.T) {
+	graph := NewGraph()
+	value := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: "7"})
+	ret := graph.AddNode(&Node{Kind: "return", DataInputs: []DataEdge{{Name: "value", SourceNode: value}}})
+	first := graph.AddNode(&Node{Kind: "defun", Value: "f", DataInputs: []DataEdge{{Name: "body", SourceNode: ret}}})
+	second := graph.AddNode(&Node{Kind: "defun", Value: "f"})
+	body := first
+	for i := 0; i < 60; i++ {
+		body = graph.AddNode(&Node{Kind: "sequence", DataInputs: []DataEdge{
+			{Name: "body", SourceNode: body}, {Name: "body", SourceNode: body},
+		}})
+	}
+	graph.EntryNode = graph.AddNode(&Node{Kind: "program", DataInputs: []DataEdge{
+		{Name: "body", SourceNode: second}, {Name: "body", SourceNode: body},
+	}})
+	p, _, count, ds := lowerToBytecode(graph, nil, nil)
+	if p != nil || len(ds) != 1 || !strings.Contains(ds[0].Message, "registration replay") ||
+		count > maxAdapterExpansion+len(graph.Nodes) {
+		t.Fatalf("duplicate replay: program present=%v, lowered=%d, diagnostics=%v", p != nil, count, ds)
+	}
+}
+
+func TestFragmentOriginRepairSharesCopiesAndBoundsBudget(t *testing.T) {
+	leaf := importFragment([]bytecode.BCInstruction{{OpString: "RETURN", Op: bytecode.OpReturn}})
+	repeated := joinFragments(leaf, leaf)
+	remaining := 1
+	repaired, ok := repeated.fillOrigins("parent", &remaining)
+	if !ok || remaining != 0 || repaired.left != repaired.right ||
+		len(repaired.flatten()) != 2 || bytecode.HasSemanticOrigin(leaf.local[0]) {
+		t.Fatal("origin repair did not preserve immutable fragment sharing")
+	}
+	if got, ok := repeated.fillOrigins("different-parent", &remaining); ok || got != nil {
+		t.Fatal("origin repair exceeded cumulative copy budget")
+	}
+
+	graph := NewGraph()
+	cached := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: "1"})
+	parent := graph.AddNode(&Node{Kind: "print", DataInputs: []DataEdge{{Name: "value", SourceNode: cached}}})
+	compiler := &bytecodeLowerer{
+		graph: graph, compiling: make(map[NodeID]bool),
+		cachedNodes: map[NodeID]*instructionFragment{cached: leaf},
+		nodeInsts:   make(map[NodeID]*instructionFragment),
+	}
+	fragment, diagnostic := compiler.compile(graph.NodeByID(parent))
+	if fragment != nil || diagnostic == nil || !strings.Contains(diagnostic.Message, "origin copy budget") {
+		t.Fatalf("compiler copy budget: %v", diagnostic)
+	}
+}
+
+// Nonempty fragments historically reuse instructions without re-registering
+// definitions. Preserve that behavior alongside empty-fragment replay.
+func TestFragmentPreservesNonemptyDuplicateRegistrationCache(t *testing.T) {
+	graph := NewGraph()
+	define := func(value string) NodeID {
+		literal := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: value})
+		ret := graph.AddNode(&Node{Kind: "return", DataInputs: []DataEdge{{Name: "value", SourceNode: literal}}})
+		return graph.AddNode(&Node{Kind: "defun", Value: "f", DataInputs: []DataEdge{{Name: "body", SourceNode: ret}}})
+	}
+	first, second := define("1"), define("2")
+	literal := graph.AddNode(&Node{Kind: "const", LiteralKind: "INT", Value: "3"})
+	printed := graph.AddNode(&Node{Kind: "print", DataInputs: []DataEdge{{Name: "value", SourceNode: literal}}})
+	wrapper := graph.AddNode(&Node{Kind: "sequence", DataInputs: []DataEdge{
+		{Name: "body", SourceNode: first}, {Name: "body", SourceNode: printed},
+	}})
+	call := graph.AddNode(&Node{Kind: "call", Value: "f"})
+	graph.EntryNode = graph.AddNode(&Node{Kind: "program", DataInputs: []DataEdge{
+		{Name: "body", SourceNode: wrapper}, {Name: "body", SourceNode: second},
+		{Name: "body", SourceNode: wrapper}, {Name: "body", SourceNode: call},
+	}})
+	p, ds := LowerToBytecode(graph)
+	if p == nil || len(ds) != 0 || p.Functions["f"] == nil {
+		t.Fatalf("definitions: %v", ds)
+	}
+	got := p.Functions["f"].Instructions[0].ValueOperand
+	if got != int64(2) {
+		t.Fatalf("registered function value: %v (%T), expected baseline 2", got, got)
+	}
+	t.Logf("registered duplicate function value: %v", got)
+}

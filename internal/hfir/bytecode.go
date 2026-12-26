@@ -24,9 +24,9 @@ func LowerToBytecode(graph *Graph) (*bytecode.BCProgram, []Diagnostic) {
 // BCProgram, reusing cached bytecode fragments for preserved subgraphs.
 func LowerToBytecodeIncremental(graph *Graph, preservedCache map[NodeID][]bytecode.BCInstruction) (*bytecode.BCProgram, map[NodeID][]bytecode.BCInstruction, int, []Diagnostic) {
 	fragments := make(map[NodeID]*instructionFragment, len(preservedCache))
-	remaining := maxLoweredInstructions
+	remaining := maxLegacyCacheInstructions
 	for id, insts := range preservedCache {
-		if len(insts) > remaining {
+		if len(insts) > maxLoweredInstructions || len(insts) > remaining {
 			return nil, nil, 0, []Diagnostic{(&bytecodeLowerer{graph: graph}).diagnostic(nil, "HFIR legacy cache exceeds instruction expansion limit")}
 		}
 		remaining -= len(insts)
@@ -38,7 +38,7 @@ func LowerToBytecodeIncremental(graph *Graph, preservedCache map[NodeID][]byteco
 	if cache == nil {
 		return prog, nil, count, diags
 	}
-	remaining = maxLoweredInstructions
+	remaining = maxLegacyCacheInstructions
 	for _, fragment := range cache {
 		if fragment.length() > remaining {
 			return nil, nil, count, []Diagnostic{(&bytecodeLowerer{graph: graph}).diagnostic(nil, "HFIR legacy cache exceeds instruction expansion limit")}
@@ -54,12 +54,13 @@ func LowerToBytecodeIncremental(graph *Graph, preservedCache map[NodeID][]byteco
 
 func lowerToBytecode(graph *Graph, preservedCache map[NodeID]*instructionFragment, shared map[NodeID]string) (*bytecode.BCProgram, map[NodeID]*instructionFragment, int, []Diagnostic) {
 	compiler := &bytecodeLowerer{
-		graph:       graph,
-		shared:      shared,
-		compiling:   make(map[NodeID]bool),
-		cachedNodes: preservedCache,
-		reusedNodes: make(map[NodeID]bool),
-		nodeInsts:   make(map[NodeID]*instructionFragment),
+		graph:               graph,
+		shared:              shared,
+		compiling:           make(map[NodeID]bool),
+		cachedNodes:         preservedCache,
+		reusedNodes:         make(map[NodeID]bool),
+		nodeInsts:           make(map[NodeID]*instructionFragment),
+		originCopyRemaining: maxLegacyCacheInstructions,
 		prog: &bytecode.BCProgram{
 			Version:   1,
 			Functions: make(map[string]*bytecode.BCFunction),
@@ -70,13 +71,23 @@ func lowerToBytecode(graph *Graph, preservedCache map[NodeID]*instructionFragmen
 	}
 	// A cache hit must never skip registration of a reachable definition.
 	var definitions []NodeID
+	definitionNames := make(map[string]int)
 	for _, node := range graph.Nodes {
 		if node != nil && node.Kind == "defun" {
 			definitions = append(definitions, node.ID)
+			definitionNames[node.Value]++
 		}
 	}
 	if len(definitions) > 0 {
-		compiler.registersFunctions = BuildDependencyIndex(graph).ReverseClosure(definitions)
+		index := BuildDependencyIndex(graph)
+		compiler.registersFunctions = index.ReverseClosure(definitions)
+		var duplicateIDs []NodeID
+		for _, node := range graph.Nodes {
+			if node != nil && node.Kind == "defun" && definitionNames[node.Value] > 1 {
+				duplicateIDs = append(duplicateIDs, node.ID)
+			}
+		}
+		compiler.duplicateRegistrations = index.ReverseClosure(duplicateIDs)
 	}
 	entry := graph.NodeByID(graph.EntryNode)
 	if entry == nil {
@@ -97,17 +108,20 @@ func lowerToBytecode(graph *Graph, preservedCache map[NodeID]*instructionFragmen
 }
 
 type bytecodeLowerer struct {
-	shared             map[NodeID]string
-	buildingShared     map[NodeID]bool
-	graph              *Graph
-	prog               *bytecode.BCProgram
-	compiling          map[NodeID]bool
-	cachedNodes        map[NodeID]*instructionFragment
-	reusedNodes        map[NodeID]bool
-	nodeInsts          map[NodeID]*instructionFragment
-	loweredCount       int
-	registersFunctions map[NodeID]bool
-	materialized       int
+	shared                 map[NodeID]string
+	buildingShared         map[NodeID]bool
+	graph                  *Graph
+	prog                   *bytecode.BCProgram
+	compiling              map[NodeID]bool
+	cachedNodes            map[NodeID]*instructionFragment
+	reusedNodes            map[NodeID]bool
+	nodeInsts              map[NodeID]*instructionFragment
+	loweredCount           int
+	registersFunctions     map[NodeID]bool
+	duplicateRegistrations map[NodeID]bool
+	registrationReplayWork int
+	originCopyRemaining    int
+	materialized           int
 }
 
 func (c *bytecodeLowerer) materialize(node *Node, fragment *instructionFragment) ([]bytecode.BCInstruction, *Diagnostic) {
@@ -146,7 +160,24 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions *instructionFragment
 		bytecode.SetSemanticOrigin(&inst, string(node.ID))
 		return localFragment([]bytecode.BCInstruction{inst}), nil
 	}
-	// Definitions and their enclosing fragments must rebuild the function table.
+	// Current-run fragments already registered their definitions. Empty
+	// fragments must also be memoized, or a shared empty DAG expands forever.
+	// Where duplicate names are present, retain the legacy re-registration
+	// behavior of a repeated definition or empty enclosing fragment.
+	if fragment, ok := c.nodeInsts[node.ID]; ok {
+		if !c.duplicateRegistrations[node.ID] || (node.Kind != "defun" && fragment.length() > 0) {
+			return fragment, nil
+		}
+		// Keep legacy duplicate-name registration order, but bound replay of
+		// an effect-only DAG independently of materialized instruction count.
+		cost := uint64(len(node.DataInputs)) + uint64(len(node.ControlEdges)) + 1
+		if cost > uint64(maxAdapterExpansion-c.registrationReplayWork) {
+			d := c.diagnostic(node, "HFIR duplicate function registration replay exceeds limit")
+			return nil, &d
+		}
+		c.registrationReplayWork += int(cost)
+	}
+	// Preserved fragments belong to an earlier program's function table.
 	if !c.registersFunctions[node.ID] {
 		if c.cachedNodes != nil && c.cachedNodes[node.ID] != nil {
 			if c.reusedNodes != nil {
@@ -158,9 +189,10 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions *instructionFragment
 			}
 			return c.cachedNodes[node.ID], nil
 		}
-		if c.nodeInsts != nil && c.nodeInsts[node.ID] != nil {
-			return c.nodeInsts[node.ID], nil
-		}
+	}
+	if c.loweredCount >= maxLoweredInstructions {
+		d := c.diagnostic(node, "HFIR lowering exceeds instruction expansion work limit")
+		return nil, &d
 	}
 	c.loweredCount++
 	defer func() {
@@ -172,7 +204,13 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions *instructionFragment
 			instructions, diagnostic = nil, &d
 			return
 		}
-		instructions = instructions.fillOrigins(node.ID)
+		var ok bool
+		instructions, ok = instructions.fillOrigins(node.ID, &c.originCopyRemaining)
+		if !ok {
+			d := c.diagnostic(node, "HFIR legacy cache origin copy budget exceeded")
+			instructions, diagnostic = nil, &d
+			return
+		}
 		if c.nodeInsts != nil {
 			c.nodeInsts[node.ID] = instructions
 		}

@@ -6,6 +6,11 @@ import "github.com/howlcipher/howlframe/internal/bytecode"
 // The adapter retains its stricter graph/expansion limits.
 const maxLoweredInstructions = 1 << 20
 
+// The legacy slice-cache API materializes overlapping subtrees separately.
+// Its own aggregate budget preserves the admitted deep-chain corpus without
+// allowing an unbounded amount of flattened cache output.
+const maxLegacyCacheInstructions = 4 << 20
+
 // instructionFragment owns local emissions or references two ordered fragments.
 // Published fragments are immutable; every occurrence is expanded in order.
 type instructionFragment struct {
@@ -83,20 +88,49 @@ func importFragment(insts []bytecode.BCInstruction) *instructionFragment {
 	return f
 }
 
-func (f *instructionFragment) fillOrigins(id NodeID) *instructionFragment {
+func (f *instructionFragment) fillOrigins(id NodeID, remaining *int) (*instructionFragment, bool) {
 	if f == nil || !f.needsOrigin {
-		return f
+		return f, true
 	}
-	if f.local != nil {
-		insts := f.flatten()
-		for i := range insts {
-			if insts[i].OpString != "" && !bytecode.HasSemanticOrigin(insts[i]) {
-				bytecode.SetSemanticOrigin(&insts[i], string(id))
-			}
+	// Repeated references under this node use the same origin. Clone each
+	// unique fragment once and bound copies across the entire legacy lowering.
+	memo := make(map[*instructionFragment]*instructionFragment)
+	var fill func(*instructionFragment) (*instructionFragment, bool)
+	fill = func(part *instructionFragment) (*instructionFragment, bool) {
+		if part == nil || !part.needsOrigin {
+			return part, true
 		}
-		return localFragment(insts)
+		if filled, ok := memo[part]; ok {
+			return filled, true
+		}
+		var filled *instructionFragment
+		if part.local != nil {
+			if len(part.local) > *remaining {
+				return nil, false
+			}
+			*remaining -= len(part.local)
+			insts := part.flatten()
+			for i := range insts {
+				if insts[i].OpString != "" && !bytecode.HasSemanticOrigin(insts[i]) {
+					bytecode.SetSemanticOrigin(&insts[i], string(id))
+				}
+			}
+			filled = localFragment(insts)
+		} else {
+			left, ok := fill(part.left)
+			if !ok {
+				return nil, false
+			}
+			right, ok := fill(part.right)
+			if !ok {
+				return nil, false
+			}
+			filled = joinFragments(left, right)
+		}
+		memo[part] = filled
+		return filled, true
 	}
-	return joinFragments(f.left.fillOrigins(id), f.right.fillOrigins(id))
+	return fill(f)
 }
 
 // Use the bytecode helper's local emissions with a single placeholder for the
