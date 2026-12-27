@@ -32,7 +32,7 @@ type IncrementalCompiler struct {
 	lastGraph   *Graph
 	lastIndex   *DependencyIndex
 	lastMan     *ArtifactManifest
-	cachedInsts map[NodeID][]bytecode.BCInstruction
+	cachedInsts map[NodeID]*instructionFragment
 }
 
 // NewIncrementalCompiler initializes an incremental compiler with backing storage.
@@ -260,9 +260,9 @@ func (c *IncrementalCompiler) Compile(graph *Graph) (*CompileResult, error) {
 	}, nil
 }
 
-func (c *IncrementalCompiler) lowerArtifact(graph *Graph, preservedNodes []NodeID) ([]byte, string, int, map[NodeID][]bytecode.BCInstruction, error) {
+func (c *IncrementalCompiler) lowerArtifact(graph *Graph, preservedNodes []NodeID) ([]byte, string, int, map[NodeID]*instructionFragment, error) {
 	if c.target == "bytecode" {
-		preservedCache := make(map[NodeID][]bytecode.BCInstruction)
+		preservedCache := make(map[NodeID]*instructionFragment)
 		if c.cachedInsts != nil {
 			for _, id := range preservedNodes {
 				if insts, ok := c.cachedInsts[id]; ok {
@@ -270,7 +270,7 @@ func (c *IncrementalCompiler) lowerArtifact(graph *Graph, preservedNodes []NodeI
 				}
 			}
 		}
-		prog, newCache, loweredCount, diags := LowerToBytecodeIncremental(graph, preservedCache)
+		prog, newCache, loweredCount, diags := lowerToBytecode(graph, preservedCache, nil)
 		if len(diags) > 0 {
 			for _, d := range diags {
 				if d.Severity == SeverityError {

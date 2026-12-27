@@ -16,24 +16,51 @@ const BytecodeUnsupportedCode = "HFIR_BYTECODE_UNSUPPORTED"
 // BCProgram. It accepts only a graph: it neither reconstructs an AST nor calls
 // the legacy AST bytecode compiler.
 func LowerToBytecode(graph *Graph) (*bytecode.BCProgram, []Diagnostic) {
-	prog, _, _, diags := LowerToBytecodeIncremental(graph, nil)
+	prog, _, _, diags := lowerToBytecode(graph, nil, nil)
 	return prog, diags
 }
 
 // LowerToBytecodeIncremental converts the Phase-1 semantic HFIR subset into a
 // BCProgram, reusing cached bytecode fragments for preserved subgraphs.
 func LowerToBytecodeIncremental(graph *Graph, preservedCache map[NodeID][]bytecode.BCInstruction) (*bytecode.BCProgram, map[NodeID][]bytecode.BCInstruction, int, []Diagnostic) {
-	return lowerToBytecode(graph, preservedCache, nil)
+	fragments := make(map[NodeID]*instructionFragment, len(preservedCache))
+	remaining := maxLegacyCacheInstructions
+	for id, insts := range preservedCache {
+		if len(insts) > maxLoweredInstructions || len(insts) > remaining {
+			return nil, nil, 0, []Diagnostic{(&bytecodeLowerer{graph: graph}).diagnostic(nil, "HFIR legacy cache exceeds instruction expansion limit")}
+		}
+		remaining -= len(insts)
+		if insts != nil {
+			fragments[id] = importFragment(insts)
+		}
+	}
+	prog, cache, count, diags := lowerToBytecode(graph, fragments, nil)
+	if cache == nil {
+		return prog, nil, count, diags
+	}
+	remaining = maxLegacyCacheInstructions
+	for _, fragment := range cache {
+		if fragment.length() > remaining {
+			return nil, nil, count, []Diagnostic{(&bytecodeLowerer{graph: graph}).diagnostic(nil, "HFIR legacy cache exceeds instruction expansion limit")}
+		}
+		remaining -= fragment.length()
+	}
+	result := make(map[NodeID][]bytecode.BCInstruction, len(cache))
+	for id, fragment := range cache {
+		result[id] = fragment.flatten()
+	}
+	return prog, result, count, diags
 }
 
-func lowerToBytecode(graph *Graph, preservedCache map[NodeID][]bytecode.BCInstruction, shared map[NodeID]string) (*bytecode.BCProgram, map[NodeID][]bytecode.BCInstruction, int, []Diagnostic) {
+func lowerToBytecode(graph *Graph, preservedCache map[NodeID]*instructionFragment, shared map[NodeID]string) (*bytecode.BCProgram, map[NodeID]*instructionFragment, int, []Diagnostic) {
 	compiler := &bytecodeLowerer{
-		graph:       graph,
-		shared:      shared,
-		compiling:   make(map[NodeID]bool),
-		cachedNodes: preservedCache,
-		reusedNodes: make(map[NodeID]bool),
-		nodeInsts:   make(map[NodeID][]bytecode.BCInstruction),
+		graph:               graph,
+		shared:              shared,
+		compiling:           make(map[NodeID]bool),
+		cachedNodes:         preservedCache,
+		reusedNodes:         make(map[NodeID]bool),
+		nodeInsts:           make(map[NodeID]*instructionFragment),
+		originCopyRemaining: maxLegacyCacheInstructions,
 		prog: &bytecode.BCProgram{
 			Version:   1,
 			Functions: make(map[string]*bytecode.BCFunction),
@@ -41,6 +68,26 @@ func lowerToBytecode(graph *Graph, preservedCache map[NodeID][]bytecode.BCInstru
 	}
 	if graph == nil {
 		return nil, nil, 0, []Diagnostic{compiler.diagnostic(nil, "HFIR graph is required")}
+	}
+	// A cache hit must never skip registration of a reachable definition.
+	var definitions []NodeID
+	definitionNames := make(map[string]int)
+	for _, node := range graph.Nodes {
+		if node != nil && node.Kind == "defun" {
+			definitions = append(definitions, node.ID)
+			definitionNames[node.Value]++
+		}
+	}
+	if len(definitions) > 0 {
+		index := BuildDependencyIndex(graph)
+		compiler.registersFunctions = index.ReverseClosure(definitions)
+		var duplicateIDs []NodeID
+		for _, node := range graph.Nodes {
+			if node != nil && node.Kind == "defun" && definitionNames[node.Value] > 1 {
+				duplicateIDs = append(duplicateIDs, node.ID)
+			}
+		}
+		compiler.duplicateRegistrations = index.ReverseClosure(duplicateIDs)
 	}
 	entry := graph.NodeByID(graph.EntryNode)
 	if entry == nil {
@@ -50,7 +97,10 @@ func lowerToBytecode(graph *Graph, preservedCache map[NodeID][]bytecode.BCInstru
 	if diagnostic != nil {
 		return nil, nil, compiler.loweredCount, []Diagnostic{*diagnostic}
 	}
-	compiler.prog.Main = insts
+	compiler.prog.Main, diagnostic = compiler.materialize(entry, insts)
+	if diagnostic != nil {
+		return nil, nil, compiler.loweredCount, []Diagnostic{*diagnostic}
+	}
 	if !compiler.prog.AttachTrustedMainOrigins() || !compiler.prog.BindLocalizationIdentity(GraphHash(graph)) {
 		return nil, nil, compiler.loweredCount, []Diagnostic{compiler.diagnostic(entry, "direct HFIR lowering produced incomplete instruction provenance")}
 	}
@@ -58,18 +108,32 @@ func lowerToBytecode(graph *Graph, preservedCache map[NodeID][]bytecode.BCInstru
 }
 
 type bytecodeLowerer struct {
-	shared         map[NodeID]string
-	buildingShared map[NodeID]bool
-	graph          *Graph
-	prog           *bytecode.BCProgram
-	compiling      map[NodeID]bool
-	cachedNodes    map[NodeID][]bytecode.BCInstruction
-	reusedNodes    map[NodeID]bool
-	nodeInsts      map[NodeID][]bytecode.BCInstruction
-	loweredCount   int
+	shared                 map[NodeID]string
+	buildingShared         map[NodeID]bool
+	graph                  *Graph
+	prog                   *bytecode.BCProgram
+	compiling              map[NodeID]bool
+	cachedNodes            map[NodeID]*instructionFragment
+	reusedNodes            map[NodeID]bool
+	nodeInsts              map[NodeID]*instructionFragment
+	loweredCount           int
+	registersFunctions     map[NodeID]bool
+	duplicateRegistrations map[NodeID]bool
+	registrationReplayWork int
+	originCopyRemaining    int
+	materialized           int
 }
 
-func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruction, diagnostic *Diagnostic) {
+func (c *bytecodeLowerer) materialize(node *Node, fragment *instructionFragment) ([]bytecode.BCInstruction, *Diagnostic) {
+	if fragment.length() > maxLoweredInstructions-c.materialized {
+		d := c.diagnostic(node, "HFIR instruction expansion exceeds 1048576 instructions")
+		return nil, &d
+	}
+	c.materialized += fragment.length()
+	return fragment.flatten(), nil
+}
+
+func (c *bytecodeLowerer) compile(node *Node) (instructions *instructionFragment, diagnostic *Diagnostic) {
 	if node == nil {
 		value := c.diagnostic(nil, "HFIR node is missing")
 		return nil, &value
@@ -85,44 +149,70 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			if d != nil {
 				return nil, d
 			}
-			body = append(body, instruction(bytecode.OpReturn, "RETURN", nil))
-			c.prog.Functions[name] = &bytecode.BCFunction{Name: name, Instructions: body}
+			body = joinFragments(body, localFragment([]bytecode.BCInstruction{instruction(bytecode.OpReturn, "RETURN", nil)}))
+			bodyInstructions, d := c.materialize(node, body)
+			if d != nil {
+				return nil, d
+			}
+			c.prog.Functions[name] = &bytecode.BCFunction{Name: name, Instructions: bodyInstructions}
 		}
 		inst := instruction(bytecode.OpCall, "CALL", func(i *bytecode.BCInstruction) { i.StringOperand = name })
 		bytecode.SetSemanticOrigin(&inst, string(node.ID))
-		return []bytecode.BCInstruction{inst}, nil
+		return localFragment([]bytecode.BCInstruction{inst}), nil
 	}
-	// A defun registers a BCFunction. That side effect is not stored in the
-	// instruction cache, so a preserved defun is lowered again and the
-	// function table is rebuilt. while has no function-table side effect.
-	if node.Kind != "defun" {
+	// Current-run fragments already registered their definitions. Empty
+	// fragments must also be memoized, or a shared empty DAG expands forever.
+	// Where duplicate names are present, retain the legacy re-registration
+	// behavior of a repeated definition or empty enclosing fragment.
+	if fragment, ok := c.nodeInsts[node.ID]; ok {
+		if !c.duplicateRegistrations[node.ID] || (node.Kind != "defun" && fragment.length() > 0) {
+			return fragment, nil
+		}
+		// Keep legacy duplicate-name registration order, but bound replay of
+		// an effect-only DAG independently of materialized instruction count.
+		cost := uint64(len(node.DataInputs)) + uint64(len(node.ControlEdges)) + 1
+		if cost > uint64(maxAdapterExpansion-c.registrationReplayWork) {
+			d := c.diagnostic(node, "HFIR duplicate function registration replay exceeds limit")
+			return nil, &d
+		}
+		c.registrationReplayWork += int(cost)
+	}
+	// Preserved fragments belong to an earlier program's function table.
+	if !c.registersFunctions[node.ID] {
 		if c.cachedNodes != nil && c.cachedNodes[node.ID] != nil {
 			if c.reusedNodes != nil {
 				c.reusedNodes[node.ID] = true
 			}
-			return append([]bytecode.BCInstruction(nil), c.cachedNodes[node.ID]...), nil
+			if c.cachedNodes[node.ID].length() > maxLoweredInstructions {
+				d := c.diagnostic(node, "HFIR instruction expansion exceeds 1048576 instructions")
+				return nil, &d
+			}
+			return c.cachedNodes[node.ID], nil
 		}
-		if c.nodeInsts != nil && c.nodeInsts[node.ID] != nil {
-			return append([]bytecode.BCInstruction(nil), c.nodeInsts[node.ID]...), nil
-		}
+	}
+	if c.loweredCount >= maxLoweredInstructions {
+		d := c.diagnostic(node, "HFIR lowering exceeds instruction expansion work limit")
+		return nil, &d
 	}
 	c.loweredCount++
 	defer func() {
 		if diagnostic != nil {
 			return
 		}
-		for index := range instructions {
-			if instructions[index].OpString == "" {
-				continue
-			}
-			// Children return with their own marker. Instructions emitted by this
-			// node receive its canonical semantic identity here.
-			if !bytecode.HasSemanticOrigin(instructions[index]) {
-				bytecode.SetSemanticOrigin(&instructions[index], string(node.ID))
-			}
+		if instructions.length() > maxLoweredInstructions {
+			d := c.diagnostic(node, "HFIR instruction expansion exceeds 1048576 instructions")
+			instructions, diagnostic = nil, &d
+			return
+		}
+		var ok bool
+		instructions, ok = instructions.fillOrigins(node.ID, &c.originCopyRemaining)
+		if !ok {
+			d := c.diagnostic(node, "HFIR legacy cache origin copy budget exceeded")
+			instructions, diagnostic = nil, &d
+			return
 		}
 		if c.nodeInsts != nil {
-			c.nodeInsts[node.ID] = append([]bytecode.BCInstruction(nil), instructions...)
+			c.nodeInsts[node.ID] = instructions
 		}
 	}()
 	if c.compiling[node.ID] {
@@ -135,17 +225,22 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 	if diagnostic != nil {
 		return nil, diagnostic
 	}
-	compileChild := func(index int) ([]bytecode.BCInstruction, *Diagnostic) {
+	emit := func(op bytecode.Opcode, name string, apply func(*bytecode.BCInstruction)) *instructionFragment {
+		inst := instruction(op, name, apply)
+		bytecode.SetSemanticOrigin(&inst, string(node.ID))
+		return localFragment([]bytecode.BCInstruction{inst})
+	}
+	compileChild := func(index int) (*instructionFragment, *Diagnostic) {
 		return c.compile(children[index])
 	}
-	compileAll := func() ([]bytecode.BCInstruction, *Diagnostic) {
-		var insts []bytecode.BCInstruction
+	compileAll := func() (*instructionFragment, *Diagnostic) {
+		var insts *instructionFragment
 		for _, child := range children {
 			childInsts, childDiagnostic := c.compile(child)
 			if childDiagnostic != nil {
 				return nil, childDiagnostic
 			}
-			insts = append(insts, childInsts...)
+			insts = joinFragments(insts, childInsts)
 		}
 		return insts, nil
 	}
@@ -163,13 +258,13 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			diagnostic := c.diagnostic(node, err.Error())
 			return nil, &diagnostic
 		}
-		return []bytecode.BCInstruction{instruction(bytecode.OpLoadConst, "LOAD_CONST", func(inst *bytecode.BCInstruction) { inst.ValueOperand = value })}, nil
+		return emit(bytecode.OpLoadConst, "LOAD_CONST", func(inst *bytecode.BCInstruction) { inst.ValueOperand = value }), nil
 	case "symbol":
 		if node.Value == "" {
 			diagnostic := c.diagnostic(node, "symbol node has no name")
 			return nil, &diagnostic
 		}
-		return []bytecode.BCInstruction{instruction(bytecode.OpLoadVar, "LOAD_VAR", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })}, nil
+		return emit(bytecode.OpLoadVar, "LOAD_VAR", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value }), nil
 	case "let":
 		if node.Value == "" || len(children) != 2 || node.DataInputs[0].Name != "value" || node.DataInputs[1].Name != "body" {
 			diagnostic := c.diagnostic(node, "let requires a name, value, and body")
@@ -183,8 +278,8 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		value = append(value, instruction(bytecode.OpStoreVar, "STORE_VAR", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value }))
-		return append(value, body...), nil
+		value = joinFragments(value, emit(bytecode.OpStoreVar, "STORE_VAR", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value }))
+		return joinFragments(value, body), nil
 	case "set":
 		if node.Value == "" || len(children) != 1 || node.DataInputs[0].Name != "value" {
 			diagnostic := c.diagnostic(node, "set requires a name and value")
@@ -194,7 +289,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpSetVar, "SET_VAR", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
+		return joinFragments(insts, emit(bytecode.OpSetVar, "SET_VAR", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
 	case "if":
 		successors, shapeDiagnostic := c.ifSuccessors(node)
 		if shapeDiagnostic != nil {
@@ -212,17 +307,17 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		// JUMP_IF_FALSE skips the then-branch. A present else is skipped
 		// by JUMP. No new opcode.
 		if len(successors) == 2 {
-			condition = append(condition, instruction(bytecode.OpJumpIfFalse, "JUMP_IF_FALSE", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(thenInsts) + 1) }))
-			return append(condition, thenInsts...), nil
+			condition = joinFragments(condition, emit(bytecode.OpJumpIfFalse, "JUMP_IF_FALSE", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(thenInsts.length() + 1) }))
+			return joinFragments(condition, thenInsts), nil
 		}
 		elseInsts, childDiagnostic := c.compile(successors[2])
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		condition = append(condition, instruction(bytecode.OpJumpIfFalse, "JUMP_IF_FALSE", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(thenInsts) + 2) }))
-		condition = append(condition, thenInsts...)
-		condition = append(condition, instruction(bytecode.OpJump, "JUMP", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(elseInsts) + 1) }))
-		return append(condition, elseInsts...), nil
+		condition = joinFragments(condition, emit(bytecode.OpJumpIfFalse, "JUMP_IF_FALSE", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(thenInsts.length() + 2) }))
+		condition = joinFragments(condition, thenInsts)
+		condition = joinFragments(condition, emit(bytecode.OpJump, "JUMP", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(elseInsts.length() + 1) }))
+		return joinFragments(condition, elseInsts), nil
 	case "binary":
 		if len(children) != 2 || node.DataInputs[0].Name != "left" || node.DataInputs[1].Name != "right" || node.Value == "" {
 			diagnostic := c.diagnostic(node, "binary operation requires operator, left, and right")
@@ -237,13 +332,13 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			if d != nil {
 				return nil, d
 			}
-			return bytecode.ShortCircuit(node.Value, left, right), nil
+			return shortCircuitFragment(node.Value, left, right, node.ID), nil
 		}
 		insts, childDiagnostic := compileAll()
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpBinop, "BINOP", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
+		return joinFragments(insts, emit(bytecode.OpBinop, "BINOP", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
 	case "list":
 		if !allEdgesNamed(node, "item") {
 			diagnostic := c.diagnostic(node, "list requires item edges")
@@ -253,13 +348,13 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpMakeList, "MAKE_LIST", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(children)) })), nil
+		return joinFragments(insts, emit(bytecode.OpMakeList, "MAKE_LIST", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(children)) })), nil
 	case "dict":
 		if !allEdgesNamed(node, "entry") {
 			diagnostic := c.diagnostic(node, "dict requires entry edges")
 			return nil, &diagnostic
 		}
-		var insts []bytecode.BCInstruction
+		var insts *instructionFragment
 		for _, entry := range children {
 			if entry.Kind != "dict_entry" || len(entry.DataInputs) != 2 || entry.DataInputs[0].Name != "key" || entry.DataInputs[1].Name != "value" {
 				diagnostic := c.diagnostic(entry, "dict entry requires key and value")
@@ -274,10 +369,10 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 				if childDiagnostic != nil {
 					return nil, childDiagnostic
 				}
-				insts = append(insts, childInsts...)
+				insts = joinFragments(insts, childInsts)
 			}
 		}
-		return append(insts, instruction(bytecode.OpMakeDict, "MAKE_DICT", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(children)) })), nil
+		return joinFragments(insts, emit(bytecode.OpMakeDict, "MAKE_DICT", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(children)) })), nil
 	case "print":
 		if !allEdgesNamed(node, "value") {
 			diagnostic := c.diagnostic(node, "print requires value edges")
@@ -287,7 +382,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpPrint, "PRINT", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(children)) })), nil
+		return joinFragments(insts, emit(bytecode.OpPrint, "PRINT", func(inst *bytecode.BCInstruction) { inst.IntOperand = int64(len(children)) })), nil
 	case "stderr", "exit", "convert", "list_len", "env", "map_keys":
 		if len(children) != 1 || node.DataInputs[0].Name != "value" {
 			diagnostic := c.diagnostic(node, node.Kind+" requires one value")
@@ -317,7 +412,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		case "env":
 			op, name = bytecode.OpEnv, "ENV"
 		}
-		return append(insts, instruction(op, name, func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
+		return joinFragments(insts, emit(op, name, func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
 	case "read_file":
 		if len(children) != 1 || node.DataInputs[0].Name != "path" {
 			diagnostic := c.diagnostic(node, "read_file requires path")
@@ -327,7 +422,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpReadFile, "READ_FILE", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpReadFile, "READ_FILE", nil)), nil
 	case "write_file":
 		if len(children) != 2 || node.DataInputs[0].Name != "path" || node.DataInputs[1].Name != "data" {
 			diagnostic := c.diagnostic(node, "write_file requires path and data")
@@ -339,7 +434,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		}
 		// Same operand order as bytecode.CompileToBytecode: path, then data.
 		// WRITE_FILE pops data, then path. No new opcode.
-		return append(insts, instruction(bytecode.OpWriteFile, "WRITE_FILE", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpWriteFile, "WRITE_FILE", nil)), nil
 	case "mkdir":
 		if len(children) != 1 || node.DataInputs[0].Name != "path" {
 			diagnostic := c.diagnostic(node, "mkdir requires path")
@@ -349,7 +444,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpMkdir, "MKDIR", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpMkdir, "MKDIR", nil)), nil
 	case "exec":
 		if len(children) < 1 || node.DataInputs[0].Name != "cmd" {
 			diagnostic := c.diagnostic(node, "exec requires a command")
@@ -368,7 +463,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		// Same operand order as bytecode.CompileToBytecode: command, then
 		// each argument. EXEC's IntOperand is the argument count. The VM
 		// pops the arguments and then the command. No new opcode.
-		return append(insts, instruction(bytecode.OpExec, "EXEC", func(inst *bytecode.BCInstruction) {
+		return joinFragments(insts, emit(bytecode.OpExec, "EXEC", func(inst *bytecode.BCInstruction) {
 			inst.IntOperand = int64(len(children) - 1)
 		})), nil
 	case "fetch":
@@ -388,7 +483,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		insts = append(insts, methodInsts...)
+		insts = joinFragments(insts, methodInsts)
 		// Same operand order as bytecode.CompileToBytecode: URL, then method.
 		// FETCH pops the method and then the URL. A body lowers exactly as
 		// the AST compiler lowers it (#143): HTTP_REQUEST with the
@@ -398,9 +493,9 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			if childDiagnostic != nil {
 				return nil, childDiagnostic
 			}
-			return append(insts, bytecode.FetchWithBody(bodyInsts)...), nil
+			return joinFragments(joinFragments(insts, bodyInsts), originFragment(bytecode.FetchWithBody(nil), node.ID)), nil
 		}
-		return append(insts, instruction(bytecode.OpFetch, "FETCH", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpFetch, "FETCH", nil)), nil
 	case "parse_json":
 		if len(children) != 1 || node.DataInputs[0].Name != "content" {
 			diagnostic := c.diagnostic(node, "parse_json requires content")
@@ -418,7 +513,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			diagnostic := c.diagnostic(node, "parse_json content must be a bound symbol")
 			return nil, &diagnostic
 		}
-		return []bytecode.BCInstruction{instruction(bytecode.OpParseJson, "PARSE_JSON", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })}, nil
+		return emit(bytecode.OpParseJson, "PARSE_JSON", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value }), nil
 	case "is_nil":
 		if len(children) != 1 || node.DataInputs[0].Name != "value" {
 			diagnostic := c.diagnostic(node, "is_nil requires value")
@@ -428,7 +523,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpIsNil, "IS_NIL", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpIsNil, "IS_NIL", nil)), nil
 	case "html_escape":
 		if len(children) != 1 || node.DataInputs[0].Name != "value" {
 			diagnostic := c.diagnostic(node, "html_escape requires value")
@@ -440,7 +535,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		}
 		// Same operand as bytecode.CompileToBytecode: the text, then
 		// HTML_ESCAPE. No string operand. No new opcode and no capability.
-		return append(insts, instruction(bytecode.OpHTMLEscape, "HTML_ESCAPE", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpHTMLEscape, "HTML_ESCAPE", nil)), nil
 	case "attr_escape":
 		if len(children) != 1 || node.DataInputs[0].Name != "value" {
 			diagnostic := c.diagnostic(node, "attr_escape requires value")
@@ -452,7 +547,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		}
 		// Same operand as bytecode.CompileToBytecode: the text, then
 		// ATTR_ESCAPE. No string operand. No new opcode and no capability.
-		return append(insts, instruction(bytecode.OpAttrEscape, "ATTR_ESCAPE", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpAttrEscape, "ATTR_ESCAPE", nil)), nil
 	case "regex_match":
 		if len(children) != 2 || node.DataInputs[0].Name != "pattern" || node.DataInputs[1].Name != "string" {
 			diagnostic := c.diagnostic(node, "regex_match requires pattern and string")
@@ -466,7 +561,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		// then the string, then REGEX_MATCH. The opcode pops the string
 		// and then the pattern. No string operand. No new opcode and no
 		// capability.
-		return append(insts, instruction(bytecode.OpRegexMatch, "REGEX_MATCH", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpRegexMatch, "REGEX_MATCH", nil)), nil
 	case "time_now":
 		if len(children) != 0 {
 			diagnostic := c.diagnostic(node, "time_now takes no arguments")
@@ -474,7 +569,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		}
 		// Same instruction as bytecode.CompileToBytecode: a bare TIME_NOW.
 		// Pops 0, pushes 1, no operand. No new opcode and no capability.
-		return []bytecode.BCInstruction{instruction(bytecode.OpTimeNow, "TIME_NOW", nil)}, nil
+		return emit(bytecode.OpTimeNow, "TIME_NOW", nil), nil
 	case "sleep":
 		if len(children) != 1 || node.DataInputs[0].Name != "" {
 			diagnostic := c.diagnostic(node, "sleep requires one duration")
@@ -487,16 +582,16 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		// Same shape as bytecode.CompileToBytecode: the duration child,
 		// then SLEEP. The edge name stays empty because SLEEP's operand
 		// list is empty. Pops 1, pushes 0. No new opcode and no capability.
-		return append(insts, instruction(bytecode.OpSleep, "SLEEP", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpSleep, "SLEEP", nil)), nil
 	case "cli_args":
 		if len(children) == 1 && node.DataInputs[0].Name == "index" {
 			insts, childDiagnostic := compileChild(0)
 			if childDiagnostic != nil {
 				return nil, childDiagnostic
 			}
-			return append(insts, instruction(bytecode.OpCliArgsGet, "CLI_ARGS_GET", nil)), nil
+			return joinFragments(insts, emit(bytecode.OpCliArgsGet, "CLI_ARGS_GET", nil)), nil
 		} else if len(children) == 0 {
-			return []bytecode.BCInstruction{instruction(bytecode.OpCliArgs, "CLI_ARGS", nil)}, nil
+			return emit(bytecode.OpCliArgs, "CLI_ARGS", nil), nil
 		}
 		diagnostic := c.diagnostic(node, "cli_args requires either zero arguments or one index")
 		return nil, &diagnostic
@@ -516,7 +611,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		case "req_path":
 			op, name = bytecode.OpHttpReqPath, "HTTP_REQ_PATH"
 		}
-		return append(insts, instruction(op, name, nil)), nil
+		return joinFragments(insts, emit(op, name, nil)), nil
 	case "str_split", "str_join":
 		if len(children) != 2 || node.DataInputs[0].Name != "value" || node.DataInputs[1].Name != "separator" {
 			diagnostic := c.diagnostic(node, node.Kind+" requires value and separator")
@@ -530,7 +625,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if node.Kind == "str_join" {
 			op, name = bytecode.OpStrJoin, "STR_JOIN"
 		}
-		return append(insts, instruction(op, name, nil)), nil
+		return joinFragments(insts, emit(op, name, nil)), nil
 	case "map_get", "list_get", "map_delete", "append":
 		if node.Kind == "map_get" && len(node.DataInputs) == 2 && node.DataInputs[0].Name == "target" && node.DataInputs[1].Name == "key" {
 			// Expression target: evaluate the dict, then the key, then
@@ -540,7 +635,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			if childDiagnostic != nil {
 				return nil, childDiagnostic
 			}
-			return append(insts, instruction(bytecode.OpMapGet, "MAP_GET", nil)), nil
+			return joinFragments(insts, emit(bytecode.OpMapGet, "MAP_GET", nil)), nil
 		}
 		edgeName := "key"
 		if node.Kind == "list_get" {
@@ -565,7 +660,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		case "append":
 			op, name = bytecode.OpAppend, "APPEND"
 		}
-		return append(insts, instruction(op, name, func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
+		return joinFragments(insts, emit(op, name, func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
 	case "map_set":
 		if node.Value == "" || len(children) != 2 || node.DataInputs[0].Name != "key" || node.DataInputs[1].Name != "value" {
 			diagnostic := c.diagnostic(node, "map_set requires a target name, key, and value")
@@ -575,7 +670,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpMapSet, "MAP_SET", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
+		return joinFragments(insts, emit(bytecode.OpMapSet, "MAP_SET", func(inst *bytecode.BCInstruction) { inst.StringOperand = node.Value })), nil
 	case "try":
 		if node.Value == "" || len(children) != 3 || node.DataInputs[0].Name != "expression" || node.DataInputs[1].Name != "success_body" || node.DataInputs[2].Name != "catch" {
 			diagnostic := c.diagnostic(node, "try requires expression, success_body, and catch edges")
@@ -603,16 +698,16 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			return nil, catchChildDiag
 		}
 
-		insts := []bytecode.BCInstruction{instruction(bytecode.OpTryLet, "TRY_LET", func(inst *bytecode.BCInstruction) {
+		insts := emit(bytecode.OpTryLet, "TRY_LET", func(inst *bytecode.BCInstruction) {
 			inst.StringOperand = node.Value
 			inst.StringOperand2 = catchNode.Value
-			inst.IntOperand = int64(len(exprInsts))
-			inst.IntOperand2 = int64(len(catchBodyInsts))
-			inst.IntOperand3 = int64(len(successInsts))
-		})}
-		insts = append(insts, exprInsts...)
-		insts = append(insts, catchBodyInsts...)
-		insts = append(insts, successInsts...)
+			inst.IntOperand = int64(exprInsts.length())
+			inst.IntOperand2 = int64(catchBodyInsts.length())
+			inst.IntOperand3 = int64(successInsts.length())
+		})
+		insts = joinFragments(insts, exprInsts)
+		insts = joinFragments(insts, catchBodyInsts)
+		insts = joinFragments(insts, successInsts)
 		return insts, nil
 	case "for":
 		iterNode, bodyNode, shapeDiagnostic := c.forSuccessors(node)
@@ -630,17 +725,17 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		// Same relative jumps as bytecode.CompileToBytecode's for case.
 		// FOR_NEXT skips the body and the back edge when the iterator is
 		// done. JUMP returns to FOR_NEXT. No new opcode.
-		var insts []bytecode.BCInstruction
-		insts = append(insts, listInsts...)
-		insts = append(insts, instruction(bytecode.OpForInit, "FOR_INIT", nil))
-		loopStart := len(insts)
-		insts = append(insts, instruction(bytecode.OpForNext, "FOR_NEXT", func(inst *bytecode.BCInstruction) {
+		var insts *instructionFragment
+		insts = joinFragments(insts, listInsts)
+		insts = joinFragments(insts, emit(bytecode.OpForInit, "FOR_INIT", nil))
+		loopStart := insts.length()
+		insts = joinFragments(insts, emit(bytecode.OpForNext, "FOR_NEXT", func(inst *bytecode.BCInstruction) {
 			inst.StringOperand = node.Value
-			inst.IntOperand = int64(len(bodyInsts) + 2)
+			inst.IntOperand = int64(bodyInsts.length() + 2)
 		}))
-		insts = append(insts, bodyInsts...)
-		insts = append(insts, instruction(bytecode.OpJump, "JUMP", func(inst *bytecode.BCInstruction) {
-			inst.IntOperand = int64(-(len(insts) - loopStart))
+		insts = joinFragments(insts, bodyInsts)
+		insts = joinFragments(insts, emit(bytecode.OpJump, "JUMP", func(inst *bytecode.BCInstruction) {
+			inst.IntOperand = int64(-(insts.length() - loopStart))
 		}))
 		return insts, nil
 	case "while":
@@ -659,13 +754,13 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		// Same relative jumps as bytecode.CompileToBytecode's while case.
 		// JUMP_IF_FALSE skips the body and the back edge. JUMP returns to
 		// the condition. No new opcode.
-		insts := append([]bytecode.BCInstruction{}, condInsts...)
-		insts = append(insts, instruction(bytecode.OpJumpIfFalse, "JUMP_IF_FALSE", func(inst *bytecode.BCInstruction) {
-			inst.IntOperand = int64(len(bodyInsts) + 2)
+		insts := condInsts
+		insts = joinFragments(insts, emit(bytecode.OpJumpIfFalse, "JUMP_IF_FALSE", func(inst *bytecode.BCInstruction) {
+			inst.IntOperand = int64(bodyInsts.length() + 2)
 		}))
-		insts = append(insts, bodyInsts...)
-		insts = append(insts, instruction(bytecode.OpJump, "JUMP", func(inst *bytecode.BCInstruction) {
-			inst.IntOperand = int64(-(len(condInsts) + 1 + len(bodyInsts)))
+		insts = joinFragments(insts, bodyInsts)
+		insts = joinFragments(insts, emit(bytecode.OpJump, "JUMP", func(inst *bytecode.BCInstruction) {
+			inst.IntOperand = int64(-(condInsts.length() + 1 + bodyInsts.length()))
 		}))
 		return insts, nil
 	case "defun":
@@ -691,21 +786,25 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 				return nil, &diagnostic
 			}
 		}
-		var bodyInsts []bytecode.BCInstruction
+		var bodyInsts *instructionFragment
 		for _, body := range bodies {
 			insts, childDiagnostic := c.compile(body)
 			if childDiagnostic != nil {
 				return nil, childDiagnostic
 			}
-			bodyInsts = append(bodyInsts, insts...)
+			bodyInsts = joinFragments(bodyInsts, insts)
 		}
 		if c.prog.Functions == nil {
 			c.prog.Functions = make(map[string]*bytecode.BCFunction)
 		}
+		bodyInstructions, d := c.materialize(node, bodyInsts)
+		if d != nil {
+			return nil, d
+		}
 		c.prog.Functions[node.Value] = &bytecode.BCFunction{
 			Name:         node.Value,
 			Params:       params,
-			Instructions: append([]bytecode.BCInstruction(nil), bodyInsts...),
+			Instructions: bodyInstructions,
 		}
 		// A definition emits no value into the caller. The call opcode does.
 		return nil, nil
@@ -721,7 +820,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 		if childDiagnostic != nil {
 			return nil, childDiagnostic
 		}
-		return append(insts, instruction(bytecode.OpCall, "CALL", func(inst *bytecode.BCInstruction) {
+		return joinFragments(insts, emit(bytecode.OpCall, "CALL", func(inst *bytecode.BCInstruction) {
 			inst.StringOperand = node.Value
 			inst.IntOperand = int64(len(children))
 		})), nil
@@ -730,7 +829,7 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 			diagnostic := c.diagnostic(node, "return requires an optional value")
 			return nil, &diagnostic
 		}
-		var insts []bytecode.BCInstruction
+		var insts *instructionFragment
 		if len(children) == 1 {
 			var childDiagnostic *Diagnostic
 			insts, childDiagnostic = compileChild(0)
@@ -738,15 +837,15 @@ func (c *bytecodeLowerer) compile(node *Node) (instructions []bytecode.BCInstruc
 				return nil, childDiagnostic
 			}
 		} else {
-			insts = []bytecode.BCInstruction{instruction(bytecode.OpLoadConst, "LOAD_CONST", func(inst *bytecode.BCInstruction) {
+			insts = emit(bytecode.OpLoadConst, "LOAD_CONST", func(inst *bytecode.BCInstruction) {
 				inst.ValueOperand = nil
-			})}
+			})
 		}
-		return append(insts, instruction(bytecode.OpReturn, "RETURN", nil)), nil
+		return joinFragments(insts, emit(bytecode.OpReturn, "RETURN", nil)), nil
 	case "type_hint", "type_hints", "type_param":
 		// Annotations have no runtime meaning. The AST bytecode compiler
 		// emits nothing for them, including inside a defun body.
-		return []bytecode.BCInstruction{}, nil
+		return nil, nil
 	default:
 		diagnostic := c.diagnostic(node, fmt.Sprintf("node kind %q is not in the Phase-1 executable subset", node.Kind))
 		return nil, &diagnostic
