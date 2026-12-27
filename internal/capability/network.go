@@ -18,7 +18,8 @@ import (
 // host and port. The coarse "network" grant never authorizes an outbound
 // request: it covers serving (http_server, routes) and the model forms only.
 //
-// Syntax: network:fetch=<host>[:<port>]
+// Syntax: network:fetch=[http://|https://]<host>[:<port>]
+// An optional scheme restricts the grant to that scheme.
 //
 //	host  a DNS name (matched exactly, case-insensitively; no wildcards,
 //	      no suffix matching) or an IP literal ([v6] in brackets)
@@ -33,7 +34,7 @@ import (
 const FetchGrantPrefix = "network:fetch="
 
 // FetchDenied is the typed detail of a refused outbound request. Required is
-// the grant that would have authorized it (network:fetch=host:port); it never
+// the grant that would have authorized it (host:port or scheme://host:port); it never
 // carries the path, query or userinfo of the URL.
 type FetchDenied struct {
 	Reason   string
@@ -42,11 +43,12 @@ type FetchDenied struct {
 
 func (e *FetchDenied) Error() string { return e.Reason }
 
-// fetchTarget is a normalized host:port pair.
+// fetchTarget is a normalized host:port pair with an optional grant scheme.
 type fetchTarget struct {
-	host string // lower-case name, or canonical IP text (no brackets)
-	port string // "" in a grant means scheme default
-	ip   bool
+	scheme string // empty only for legacy grants
+	host   string // lower-case name, or canonical IP text (no brackets)
+	port   string // "" in a grant means scheme default
+	ip     bool
 }
 
 func (t fetchTarget) String() string {
@@ -114,6 +116,11 @@ func normalizeHost(h string) (string, bool, error) {
 		}
 		return canonicalIP(addr), true, nil
 	}
+	for _, char := range h {
+		if char > 127 {
+			return "", false, fmt.Errorf("invalid host name: non-ASCII host")
+		}
+	}
 	h = strings.ToLower(h)
 	if strings.HasSuffix(h, ".") {
 		return "", false, fmt.Errorf("invalid host name: trailing dot")
@@ -162,8 +169,16 @@ func splitHostPort(s string) (string, string, error) {
 }
 
 func parseFetchSpec(spec string) (fetchTarget, error) {
+	scheme := ""
+	if prefix, authority, scoped := strings.Cut(spec, "://"); scoped {
+		scheme = strings.ToLower(prefix)
+		if scheme != "http" && scheme != "https" {
+			return fetchTarget{}, fmt.Errorf("network:fetch grant scheme must be http or https")
+		}
+		spec = authority
+	}
 	if spec == "" || strings.ContainsAny(spec, "/@?#*% \t\\") {
-		return fetchTarget{}, fmt.Errorf("network:fetch grant must be host[:port] with no scheme, path, wildcard or userinfo")
+		return fetchTarget{}, fmt.Errorf("network:fetch grant must be [http(s)://]host[:port] with no path, wildcard or userinfo")
 	}
 	h, p, err := splitHostPort(spec)
 	if err != nil {
@@ -172,14 +187,14 @@ func parseFetchSpec(spec string) (fetchTarget, error) {
 	if p != "" && !validPort(p) {
 		return fetchTarget{}, fmt.Errorf("network:fetch grant: invalid port")
 	}
-	if strings.Contains(spec, ":") && !strings.HasPrefix(spec, "[") && p == "" {
+	if strings.HasSuffix(spec, ":") && p == "" {
 		return fetchTarget{}, fmt.Errorf("network:fetch grant: empty port")
 	}
 	host, ip, err := normalizeHost(h)
 	if err != nil {
 		return fetchTarget{}, fmt.Errorf("network:fetch grant: %v", err)
 	}
-	return fetchTarget{host: host, port: p, ip: ip}, nil
+	return fetchTarget{scheme: scheme, host: host, port: p, ip: ip}, nil
 }
 
 func parseFetchGrant(raw string) (Capability, bool, error) {
@@ -191,7 +206,11 @@ func parseFetchGrant(raw string) (Capability, bool, error) {
 	if err != nil {
 		return None, true, err
 	}
-	return Capability(FetchGrantPrefix + t.String()), true, nil
+	spec = t.String()
+	if t.scheme != "" {
+		spec = t.scheme + "://" + spec
+	}
+	return Capability(FetchGrantPrefix + spec), true, nil
 }
 
 // HasFetch reports whether any host-scoped fetch grant is present.
@@ -237,7 +256,7 @@ func urlTarget(u *url.URL) (fetchTarget, error) {
 	if err != nil {
 		return deny("fetch URL host is invalid (" + err.Error() + ")")
 	}
-	return fetchTarget{host: host, port: p, ip: ip}, nil
+	return fetchTarget{scheme: scheme, host: host, port: p, ip: ip}, nil
 }
 
 func defaultPort(scheme string) string {
@@ -255,18 +274,24 @@ func (g Grants) AuthorizeFetch(u *url.URL) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	schemeScoped := false
 	for _, grant := range g {
 		parsed, ok, err := parseFetchGrant(string(grant))
 		if !ok || err != nil {
 			continue
 		}
 		gt, _ := parseFetchSpec(strings.TrimPrefix(string(parsed), FetchGrantPrefix))
-		if gt.host != t.host {
+		schemeScoped = schemeScoped || gt.scheme != ""
+		if gt.host != t.host || gt.scheme != "" && gt.scheme != t.scheme {
 			continue
 		}
-		if gt.port == t.port || gt.port == "" && t.port == defaultPort(u.Scheme) {
+		if gt.port == t.port || gt.port == "" && t.port == defaultPort(t.scheme) {
 			return string(parsed), nil
 		}
+	}
+	if schemeScoped {
+		return "", &FetchDenied{Reason: "network: fetch origin is not in the allow-list",
+			Required: FetchGrantPrefix + t.scheme + "://" + t.String()}
 	}
 	return "", &FetchDenied{Reason: "network: fetch host is not in the allow-list", Required: FetchGrantPrefix + t.String()}
 }
@@ -312,7 +337,28 @@ func checkDial(host string, literal bool, address string) error {
 // MaxFetchRedirects bounds redirect hops; each hop is re-authorized.
 const MaxFetchRedirects = 10
 
-// FetchClient returns an HTTP client that re-authorizes every redirect hop
+type authorizedFetchTransport struct {
+	grants    Grants
+	transport http.RoundTripper
+}
+
+func (t authorizedFetchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if _, err := t.grants.AuthorizeFetch(req.URL); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	return t.transport.RoundTrip(req)
+}
+
+func (t authorizedFetchTransport) CloseIdleConnections() {
+	if transport, ok := t.transport.(interface{ CloseIdleConnections() }); ok {
+		transport.CloseIdleConnections()
+	}
+}
+
+// FetchClient returns an HTTP client that authorizes initial requests and every redirect hop
 // against g, ignores proxy settings, and vets the resolved destination at
 // connection time. onHop is called for every
 // redirect hop with the matched grant or the denial. A denial surfaces from
@@ -369,7 +415,7 @@ func FetchClient(g Grants, onHop func(u *url.URL, grant string, err error)) *htt
 		rt = fetchTestTransport
 	}
 	return &http.Client{
-		Transport: rt,
+		Transport: authorizedFetchTransport{grants: g, transport: rt},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > MaxFetchRedirects {
 				return fmt.Errorf("stopped after %d redirects", MaxFetchRedirects)

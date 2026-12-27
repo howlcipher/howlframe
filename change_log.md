@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Allow optional HTTP or HTTPS scheme-scoped fetch grants for exact origin authority across the capability client and generated Go and JavaScript. Valid legacy host and port grants retain their behavior. Malformed authority spellings, including empty IPv6 ports, are rejected. Initial requests and redirects are checked before dispatch.
+
 * Isolate Unix task and status API integration tests with per-scenario loopback ephemeral listeners from the normal bytecode runner and fresh task state. Neither suite binds its application's fixed port any more, and each reproduces the port conflict on a port the test owns.
 
 * Make the shared ABI fetch test fixture lock build on Windows using native file locking while preserving Unix `flock` coordination. Native Unix contention and Windows amd64 cross-compilation are covered by verification.

@@ -67,6 +67,62 @@ func testReceiptFetch(t *testing.T, origin string) {
 		}
 	}
 }
+func TestReceiptFetchSchemeScoped(t *testing.T) {
+	const authority = "127.0.0.1:12345"
+	for _, op := range []struct {
+		form string
+		name string
+	}{{"fetch", "FETCH"}, {"http_request", "HTTP_REQUEST"}} {
+		for _, tc := range []struct {
+			name, targetScheme, grantScheme string
+			allowed                         bool
+		}{
+			{"http match", "http", "HTTP://", true},
+			{"https match", "https", "HTTPS://", true},
+			{"http with https grant", "http", "https://", false},
+			{"https with http grant", "https", "http://", false},
+			{"legacy http", "http", "", true},
+			{"legacy https", "https", "", true},
+		} {
+			t.Run(op.form+"/"+tc.name, func(t *testing.T) {
+				origin := tc.targetScheme + "://" + authority
+				rawGrant := capability.FetchGrantPrefix + tc.grantScheme + authority
+				hits := 0
+				defer capability.SetFetchTransportForTest(receiptRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					hits++
+					if req.URL.Scheme+"://"+req.URL.Host != origin {
+						t.Errorf("dispatched URL = %s, want origin %s", req.URL, origin)
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+				}))()
+
+				source := fmt.Sprintf(`(cli_app (%s %q "GET"))`, op.form, origin+"/private?token=redacted")
+				r, raw, _ := receiptRun(t, source, DefaultExecutionPolicy(), capability.Capability(rawGrant))
+				if len(r.Effects) != 1 {
+					t.Fatalf("expected one effect: %s", raw)
+				}
+				effect := r.Effects[0]
+				if effect.Op != op.name || effect.TargetSummary != origin || effect.Capability != "network" {
+					t.Fatalf("unexpected effect: %s", raw)
+				}
+				if tc.allowed {
+					if hits != 1 || r.Exit.Code != 0 || effect.Decision != "allowed" || effect.Grant != strings.ToLower(rawGrant) {
+						t.Fatalf("expected exactly one authorized dispatch, hits=%d: %s", hits, raw)
+					}
+				} else {
+					if hits != 0 || r.Exit.Code != 1 || r.Exit.Error == nil || r.Exit.Error.Code != "CAPABILITY_DENIED" ||
+						effect.Decision != "denied" || effect.Grant != capability.FetchGrantPrefix+origin {
+						t.Fatalf("expected denial before dispatch, hits=%d: %s", hits, raw)
+					}
+				}
+				if strings.Contains(raw, "/private") || strings.Contains(raw, "token=redacted") {
+					t.Fatalf("receipt leaked request path or query: %s", raw)
+				}
+			})
+		}
+	}
+}
+
 func TestReceiptEnvironmentAndExec(t *testing.T) {
 	t.Setenv("HF_RECEIPT_TEST", "secret-value-123")
 	r, raw, _ := receiptRun(t, testutil.CanonicalExecFixture(t, `(cli_app (env "HF_RECEIPT_TEST") (exec "/usr/bin/echo" "secret-argument-456"))`), DefaultExecutionPolicy(), capability.Environment, capability.Capability(testutil.CanonicalExecFixture(t, "process:exec=/usr/bin/echo *")), capability.Environment)

@@ -22,6 +22,22 @@ func TestBrowserFetchRequiresExplicitHostGrant(t *testing.T) {
 			{"suffix host", `"network:fetch=invalid"`, false},
 			{"other port", `"network:fetch=example.invalid:8443"`, false},
 			{"host grant", `"network:fetch=example.invalid"`, true},
+			{"scheme grant", `"network:fetch=https://example.invalid"`, true},
+			{"normalized scheme and host", `"network:fetch=HTTPS://EXAMPLE.INVALID:443"`, true},
+			{"other scheme", `"network:fetch=http://example.invalid:443"`, false},
+			{"scheme default port", `"network:fetch=https://example.invalid:80"`, false},
+			{"trailing slash", `"network:fetch=https://example.invalid/"`, false},
+			{"path", `"network:fetch=https://example.invalid/path"`, false},
+			{"query", `"network:fetch=https://example.invalid?query"`, false},
+			{"fragment", `"network:fetch=https://example.invalid#fragment"`, false},
+			{"userinfo", `"network:fetch=https://user@example.invalid"`, false},
+			{"wildcard", `"network:fetch=https://*.example.invalid"`, false},
+			{"malformed scheme", `"network:fetch=https:/example.invalid"`, false},
+			{"unsupported scheme", `"network:fetch=ftp://example.invalid:443"`, false},
+			{"empty port", `"network:fetch=https://example.invalid:"`, false},
+			{"noncanonical port", `"network:fetch=https://example.invalid:0443"`, false},
+			{"NUL in port", `"network:fetch=https://example.invalid:443\u0000"`, false},
+			{"excessive port", `"network:fetch=https://example.invalid:65536"`, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				// vm supplies browser globals without Node's process or require.
@@ -106,6 +122,14 @@ func TestBrowserRelativeFetchChecksResolvedHost(t *testing.T) {
 			wantURL                string
 		}{
 			{"same origin", "missions.json", "network:fetch=example.invalid", "https://example.invalid/docs/index.html", true, "https://example.invalid/docs/missions.json"},
+			{"scheme scoped relative", "missions.json", "network:fetch=https://example.invalid", "https://example.invalid/docs/index.html", true, "https://example.invalid/docs/missions.json"},
+			{"scheme scoped explicit port", "missions.json", "network:fetch=https://example.invalid:8443", "https://example.invalid:8443/docs/", true, "https://example.invalid:8443/docs/missions.json"},
+			{"same port other scheme", "missions.json", "network:fetch=https://example.invalid:8443", "http://example.invalid:8443/docs/", false, ""},
+			{"same port inverse scheme", "missions.json", "network:fetch=http://example.invalid:8443", "https://example.invalid:8443/docs/", false, ""},
+			{"scheme scoped HTTP default", "missions.json", "network:fetch=http://example.invalid", "http://example.invalid:80/docs/", true, "http://example.invalid/docs/missions.json"},
+			{"scheme scoped IPv6 normalization", "missions.json", "network:fetch=https://[0:0::1]:8443", "https://[::1]:8443/docs/", true, "https://[::1]:8443/docs/missions.json"},
+			{"non ASCII grant", "missions.json", "network:fetch=https://Kube.invalid", "https://kube.invalid/docs/", false, ""},
+			{"same port legacy grant", "missions.json", "network:fetch=example.invalid:8443", "http://example.invalid:8443/docs/", true, "http://example.invalid:8443/docs/missions.json"},
 			{"relative path", "../missions.json", "network:fetch=example.invalid", "https://example.invalid/docs/index.html", true, "https://example.invalid/missions.json"},
 			{"other host", "//evil.invalid/missions.json", "network:fetch=example.invalid", "https://example.invalid/docs/index.html", false, ""},
 			{"coarse grant", "missions.json", "network", "https://example.invalid/docs/index.html", false, ""},

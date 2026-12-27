@@ -41,6 +41,10 @@ func TestJSFetchHostScope(t *testing.T) {
 		allowed          bool
 	}{
 		{"exact", target.URL + "/a", "network:fetch=" + tHost, true},
+		{"scheme scoped exact", target.URL + "/a", "network:fetch=" + target.URL, true},
+		{"scheme scoped HTTPS grant for HTTP request", target.URL + "/a", "network:fetch=https://" + tHost, false},
+		{"scheme scoped HTTP grant for HTTPS request", "https://" + tHost + "/a", "network:fetch=" + target.URL, false},
+		{"scheme scoped path grant", target.URL + "/a", "network:fetch=" + target.URL + "/", false},
 		{"coarse network", target.URL + "/a", "network", false},
 		{"other port", target.URL + "/a", "network:fetch=127.0.0.1:1", false},
 		{"localhost name for ip grant", "http://localhost:" + port + "/a", "network:fetch=" + tHost, false},

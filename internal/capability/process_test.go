@@ -144,3 +144,24 @@ func TestAttenuateInheritFilesystemOnlyNarrows(t *testing.T) {
 		t.Fatalf("child of a parent without filesystem = %v, %v", child, err)
 	}
 }
+
+func TestAttenuateSchemeScopedFetch(t *testing.T) {
+	for _, tc := range []struct {
+		parent, child string
+		allowed       bool
+	}{
+		{"https://example.test:8443", "example.test:8443", false},
+		{"https://example.test:8443", "http://example.test:8443", false},
+		{"https://example.test:8443", "HTTPS://EXAMPLE.TEST:8443", true},
+		{"example.test:8443", "https://example.test:8443", false},
+	} {
+		parent, err := ParseGrant(FetchGrantPrefix + tc.parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child, err := Attenuate(Grants{parent}, []string{FetchGrantPrefix + tc.child})
+		if (err == nil) != tc.allowed || tc.allowed && len(child) != 1 || !tc.allowed && len(child) != 0 {
+			t.Fatalf("%s -> %s: child=%v err=%v", tc.parent, tc.child, child, err)
+		}
+	}
+}
