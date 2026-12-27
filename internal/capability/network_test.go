@@ -13,13 +13,16 @@ import (
 
 func TestParseFetchGrant(t *testing.T) {
 	for raw, want := range map[string]string{
-		"network:fetch=example.com":         "network:fetch=example.com",
-		"network:fetch=Example.COM:8080":    "network:fetch=example.com:8080",
-		"network:fetch=127.0.0.1":           "network:fetch=127.0.0.1",
-		"network:fetch=[::1]:80":            "network:fetch=[::1]:80",
-		"network:fetch=[0:0::1]":            "network:fetch=[::1]",
-		"network:fetch=169.254.169.254:80":  "network:fetch=169.254.169.254:80",
-		"network:fetch=api.example.co.uk:1": "network:fetch=api.example.co.uk:1",
+		"network:fetch=example.com":             "network:fetch=example.com",
+		"network:fetch=Example.COM:8080":        "network:fetch=example.com:8080",
+		"network:fetch=127.0.0.1":               "network:fetch=127.0.0.1",
+		"network:fetch=[::1]:80":                "network:fetch=[::1]:80",
+		"network:fetch=[0:0::1]":                "network:fetch=[::1]",
+		"network:fetch=169.254.169.254:80":      "network:fetch=169.254.169.254:80",
+		"network:fetch=api.example.co.uk:1":     "network:fetch=api.example.co.uk:1",
+		"network:fetch=https://Example.COM":     "network:fetch=https://example.com",
+		"network:fetch=HTTP://example.com:8080": "network:fetch=http://example.com:8080",
+		"network:fetch=https://[0:0::1]:8443":   "network:fetch=https://[::1]:8443",
 	} {
 		got, err := ParseGrant(raw)
 		if err != nil || string(got) != want {
@@ -27,7 +30,11 @@ func TestParseFetchGrant(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{
-		"network:fetch=", "network:fetch=*.example.com", "network:fetch=*", "network:fetch=http://example.com",
+		"network:fetch=", "network:fetch=*.example.com", "network:fetch=*", "network:fetch=ftp://example.com",
+		"network:fetch=https://example.com/", "network:fetch=http://example.com?x=1",
+		"network:fetch=https://example.com#x", "network:fetch=https://user@example.com",
+		"network:fetch=https://*.example.com", "network:fetch=http://[::1]:",
+		"network:fetch=http://[::1]80", "network:fetch=http://example.com:",
 		"network:fetch=example.com/path", "network:fetch=user@example.com", "network:fetch=example.com.",
 		"network:fetch=.example.com", "network:fetch=127.1", "network:fetch=0x7f.0.0.1", "network:fetch=2130706433",
 		"network:fetch=0177.0.0.1", "network:fetch=example.com:0", "network:fetch=example.com:",
@@ -188,5 +195,118 @@ func TestCheckDialRefusesRebindToLinkLocal(t *testing.T) {
 	// An explicitly granted IP literal is the operator's choice.
 	if err := checkDial("169.254.169.254", true, "169.254.169.254:80"); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestAuthorizeFetchSchemeScoped(t *testing.T) {
+	for _, tc := range []struct {
+		grant, target string
+		allowed       bool
+	}{
+		{"https://example.com", "https://example.com:443/path", true},
+		{"https://example.com:8443", "https://example.com:8443/path", true},
+		{"https://example.com:8443", "http://example.com:8443/path", false},
+		{"http://example.com:8443", "https://example.com:8443/path", false},
+		{"https://example.com", "http://example.com:443/path", false},
+		{"http://example.com", "https://example.com:80/path", false},
+		{"HTTPS://EXAMPLE.COM", "https://example.com/", true},
+		{"https://[::1]:8443", "https://[0:0::1]:8443/", true},
+		{"https://[::1]:8443", "http://[::1]:8443/", false},
+		{"https://api.example.com", "https://apİ.example.com/", false},
+		{"api.example.com", "https://apİ.example.com/", false},
+		{"example.com:8443", "http://example.com:8443/", true},
+		{"example.com:8443", "https://example.com:8443/", true},
+		{"example.com", "http://example.com/", true},
+		{"example.com", "https://example.com/", true},
+	} {
+		grant, err := ParseGrant(FetchGrantPrefix + tc.grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matched, err := (Grants{grant}).AuthorizeFetch(mustURL(t, tc.target))
+		if (err == nil) != tc.allowed || tc.allowed && matched != string(grant) {
+			t.Errorf("%s -> %s: matched=%q error=%v, allowed=%v", grant, tc.target, matched, err, tc.allowed)
+		}
+	}
+	_, err := (Grants{"network:fetch=https://example.com:8443"}).AuthorizeFetch(mustURL(t, "http://example.com:8443/private?secret=value"))
+	denial, ok := AsFetchDenied(err)
+	if !ok || denial.Required != "network:fetch=http://example.com:8443" ||
+		strings.Contains(denial.Reason, "private") || strings.Contains(denial.Required, "secret") {
+		t.Fatalf("scoped denial: %#v", denial)
+	}
+	if opt := FetchPrivateOptOut("network:fetch=https://127.0.0.1:8443"); opt == "" {
+		t.Fatal("scheme-scoped literal lost explicit private destination authority")
+	}
+}
+
+type schemeTestTransport func(*http.Request) (*http.Response, error)
+
+func (f schemeTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestFetchClientSchemeScopedInitialAndRedirect(t *testing.T) {
+	var hits []string
+	restore := SetFetchTransportForTest(schemeTestTransport(func(r *http.Request) (*http.Response, error) {
+		hits = append(hits, r.URL.String())
+		response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok")), Request: r}
+		if r.URL.Path == "/start" {
+			response.StatusCode = http.StatusFound
+			response.Header.Set("Location", "https://example.test:8443/end")
+		}
+		return response, nil
+	}))
+	defer restore()
+	for _, tc := range []struct{ grant, target string }{
+		{"network:fetch=https://example.test:8443", "http://example.test:8443/end"},
+		{"network:fetch=http://example.test:8443", "https://example.test:8443/end"},
+	} {
+		if _, err := FetchClient(Grants{Capability(tc.grant)}, nil).Get(tc.target); err == nil {
+			t.Errorf("opposite-scheme initial request allowed: %v", tc)
+		} else if _, ok := AsFetchDenied(err); !ok {
+			t.Fatalf("expected capability denial: %v", err)
+		}
+	}
+	if len(hits) != 0 {
+		t.Fatalf("denied requests dispatched: %v", hits)
+	}
+	httpGrant := Capability("network:fetch=http://example.test:8443")
+	httpsGrant := Capability("network:fetch=https://example.test:8443")
+	var hopErr error
+	if _, err := FetchClient(Grants{httpGrant}, func(_ *url.URL, _ string, err error) { hopErr = err }).Get("http://example.test:8443/start"); err == nil ||
+		hopErr == nil || len(hits) != 1 {
+		t.Fatalf("redirect to other scheme: hits=%v, error=%v, hop=%v", hits, err, hopErr)
+	}
+	hits = nil
+	r, err := FetchClient(Grants{httpGrant, httpsGrant}, nil).Get("http://example.test:8443/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if len(hits) != 2 {
+		t.Fatalf("authorized redirect: %v", hits)
+	}
+}
+
+type trackedRequestBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *trackedRequestBody) Close() error { b.closed = true; return nil }
+
+func TestFetchClientClosesDeniedRequestBody(t *testing.T) {
+	body := &trackedRequestBody{Reader: strings.NewReader("private")}
+	req, err := http.NewRequest("POST", "http://example.test:8443/", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := authorizedFetchTransport{
+		grants: Grants{"network:fetch=https://example.test:8443"},
+		transport: schemeTestTransport(func(*http.Request) (*http.Response, error) {
+			t.Fatal("denied request reached transport")
+			return nil, nil
+		}),
+	}
+	if _, err := transport.RoundTrip(req); err == nil || !body.closed {
+		t.Fatalf("denied body: closed=%v err=%v", body.closed, err)
 	}
 }

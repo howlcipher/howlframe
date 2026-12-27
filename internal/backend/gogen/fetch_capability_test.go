@@ -64,6 +64,8 @@ func TestGoFetchRequiresGrantBeforeRequest(t *testing.T) {
 		{"filesystem grant", "HOWLFRAME_ALLOW_CAPS=filesystem"},
 		{"coarse network grant (#165)", "HOWLFRAME_ALLOW_CAPS=network"},
 		{"other host grant", "HOWLFRAME_ALLOW_CAPS=network:fetch=localhost:" + srv.URL[strings.LastIndex(srv.URL, ":")+1:]},
+		{"other scheme same host and port", "HOWLFRAME_ALLOW_CAPS=network:fetch=https://" + strings.TrimPrefix(srv.URL, "http://")},
+		{"malformed scoped path", "HOWLFRAME_ALLOW_CAPS=network:fetch=" + srv.URL + "/"},
 	})
 
 	granted, grantErr := runGenerated(t, rootDir, code, "HOWLFRAME_ALLOW_CAPS=network:fetch="+strings.TrimPrefix(srv.URL, "http://"))
@@ -75,6 +77,10 @@ func TestGoFetchRequiresGrantBeforeRequest(t *testing.T) {
 	}
 	if strings.TrimSpace(granted) != secretBody {
 		t.Fatalf("granted stdout = %q, want %s", granted, secretBody)
+	}
+	scoped, scopedErr := runGenerated(t, rootDir, code, "HOWLFRAME_ALLOW_CAPS=network:fetch="+srv.URL)
+	if scopedErr != "" || strings.TrimSpace(scoped) != secretBody || hits.Load() != 2 {
+		t.Fatalf("matching scheme grant: stdout=%q error=%q hits=%d", scoped, scopedErr, hits.Load())
 	}
 }
 

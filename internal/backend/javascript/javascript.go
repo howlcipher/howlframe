@@ -515,8 +515,9 @@ func fetchJSHelper() string {
 }
 
 // Mirrors capability.Grants.AuthorizeFetch: exact host (WHATWG-canonical,
-// so IP literals compare in canonical form) and port; an omitted grant port
-// means the scheme default. The coarse network grant never fetches.
+// so IP literals compare in canonical form), effective port, and optional
+// scheme. An omitted port means the scheme default. The coarse network
+// grant never fetches.
 // howlFrameCanonHost mirrors capability's canonicalIP: an IPv4-mapped IPv6
 // literal ([::ffff:a.b.c.d]) is the same host as a.b.c.d (#177).
 function howlFrameCanonHost(hostname) {
@@ -540,14 +541,31 @@ function howlFrameFetchAllowed(u) {
   for (var i = 0; i < grants.length; i++) {
     if (grants[i].indexOf("network:fetch=") !== 0) continue;
     var spec = grants[i].slice("network:fetch=".length);
-    if (spec === "" || /[\/@?#*%\s\\]/.test(spec) || spec.charAt(spec.length - 1) === ":") continue;
+    var scope = /^(https?):\/\//i.exec(spec);
+    if (scope) {
+      if (u.protocol !== scope[1].toLowerCase() + ":") continue;
+      spec = spec.slice(scope[0].length);
+      if (/[^\x00-\x7f]/.test(spec)) continue;
+    }
+    // Validate the original authority before WHATWG normalization can erase
+    // prohibited URL components or reinterpret ambiguous numeric hosts.
+    if (spec === "" || /[\/@?#*%\s\\\x00-\x1f\x7f]/.test(spec) || spec.charAt(spec.length - 1) === ":") continue;
     var g;
     try { g = new URL("http://" + spec); } catch (e) { continue; }
     var writtenHost = spec.charAt(0) === "[" ? spec.slice(0, spec.indexOf("]") + 1) : spec.split(":")[0].toLowerCase();
-    if (writtenHost.charAt(0) !== "[" && /(^|\.)[0-9][^.]*$/.test(writtenHost) && writtenHost !== g.hostname) continue;
+    if (writtenHost.charAt(0) !== "[" && /(^|\.)[0-9][^.]*$/.test(writtenHost)) {
+      if (writtenHost !== g.hostname || scope && !/^\d+\.\d+\.\d+\.\d+$/.test(writtenHost)) continue;
+    }
+    if (scope && writtenHost.charAt(0) !== "[") {
+      // Origin-scoped grants accept the same DNS label grammar as Go,
+      // without allowing WHATWG to turn an invalid host into authority.
+      if (writtenHost.length > 253 || !writtenHost.split(".").every(function (label) {
+        return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label);
+      })) continue;
+    }
     if (howlFrameCanonHost(g.hostname) !== howlFrameCanonHost(u.hostname)) continue;
     var gport = /:\d+$/.test(spec) ? spec.slice(spec.lastIndexOf(":") + 1) : def;
-    if (String(Number(gport)) === gport && gport === port) return true;
+    if (String(Number(gport)) === gport && gport !== "0" && gport === port) return true;
   }
   return false;
 }

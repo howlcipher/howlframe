@@ -772,7 +772,7 @@ func howlFrameOptOutHost(u *url.URL) (string, bool) {
 
 func fetchHelperSource() string {
 	return specialPrefixGoSource() + `// howlFrameFetchAllowed mirrors capability.Grants.AuthorizeFetch: the URL's
-// host must equal a network:fetch=host[:port] grant exactly (no suffix
+// scheme (if specified) and host must match a network:fetch grant exactly (no suffix
 // match; an omitted port means the scheme default). The coarse network grant
 // never authorizes an outbound request. Redirect hops are re-checked and a
 // granted DNS name may not connect to a private or metadata address unless
@@ -794,8 +794,13 @@ func howlFrameFetchNormHost(h string) (string, bool) {
 		}
 		return a.String(), true
 	}
+	for _, char := range h {
+		if char > 127 {
+			return "", false
+		}
+	}
 	h = strings.ToLower(h)
-	if h == "" || strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") {
+	if h == "" || len(h) > 253 || strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") {
 		return "", false
 	}
 	last := h[strings.LastIndex(h, ".")+1:]
@@ -803,7 +808,7 @@ func howlFrameFetchNormHost(h string) (string, bool) {
 		return "", false
 	}
 	for _, label := range strings.Split(h, ".") {
-		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", false
 		}
 		for _, r := range label {
@@ -821,7 +826,14 @@ func howlFrameFetchSplit(s string) (string, string) {
 		if end < 0 {
 			return "", ""
 		}
-		return s[:end+1], strings.TrimPrefix(s[end+1:], ":")
+		rest := s[end+1:]
+		if rest == "" {
+			return s[:end+1], ""
+		}
+		if !strings.HasPrefix(rest, ":") {
+			return "", ""
+		}
+		return s[:end+1], rest[1:]
 	}
 	if i := strings.LastIndex(s, ":"); i >= 0 {
 		return s[:i], s[i+1:]
@@ -857,7 +869,16 @@ func howlFrameFetchAllowed(u *url.URL) bool {
 	}
 	for _, grant := range strings.Split(os.Getenv("HOWLFRAME_ALLOW_CAPS"), ",") {
 		spec, ok := strings.CutPrefix(strings.TrimSpace(grant), "network:fetch=")
-		if !ok || spec == "" || strings.ContainsAny(spec, "/@?#*% \t\\") {
+		if !ok {
+			continue
+		}
+		if prefix, authority, scoped := strings.Cut(spec, "://"); scoped {
+			if strings.ToLower(prefix) != scheme {
+				continue
+			}
+			spec = authority
+		}
+		if spec == "" || strings.ContainsAny(spec, "/@?#*% \t\\") {
 			continue
 		}
 		gh, gp := howlFrameFetchSplit(spec)

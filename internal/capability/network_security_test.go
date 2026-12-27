@@ -21,6 +21,8 @@ func TestFetchSecurity(t *testing.T) {
 		old := fetchLookupIP
 		fetchLookupIP = f
 		return func() { fetchLookupIP = old }
+	}, func(c *http.Client) *http.Transport {
+		return c.Transport.(authorizedFetchTransport).transport.(*http.Transport)
 	})
 }
 func TestFetchPrivateRanges(t *testing.T) {

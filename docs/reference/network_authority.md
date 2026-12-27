@@ -10,7 +10,8 @@ with its own egress policy as well.
 | Grant | Authorizes |
 |---|---|
 | `network` | Serving: `http_server`, `route`, `http_server_serve`, plus the model forms (`llm_generate`, `confidence`, `achieve`, `neural_circuit`, `ephemeral_circuit`, `lazy_synthesize`). **Never** an outbound `fetch` / `http_request`. |
-| `network:fetch=<host>[:<port>]` | Outbound `fetch` and `http_request` to exactly that host and port. Repeat the grant once per host. |
+| `network:fetch=<host>[:<port>]` | Outbound `fetch` and `http_request` to exactly that host and port, using either HTTP or HTTPS. Repeat the grant once per host. |
+| `network:fetch=<scheme>://<host>[:<port>]` | Outbound requests to one exact HTTP or HTTPS origin. Repeat the grant once per origin. |
 
 Response and request forms inside a route (`res`, `res_json`, `res_header`,
 `http_res`, `req_method`, `req_query`, `req_header`, `req_path`) need no
@@ -21,6 +22,7 @@ capability at all: they only touch the request the server already accepted.
 ```
 -allow-caps 'network:fetch=api.example.com'          # :80 for http, :443 for https
 -allow-caps 'network:fetch=api.example.com:8443'
+-allow-caps 'network:fetch=https://api.example.com:8443'
 -allow-caps 'network:fetch=127.0.0.1:9000,network:fetch=[::1]:9000'
 ```
 
@@ -29,6 +31,18 @@ capability at all: they only touch the request the server already accepted.
   `a.example.com` or `evilexample.com`).
 * A grant without a port covers only the scheme default (80 for `http`, 443
   for `https`).
+* An optional `http://` or `https://` prefix pins the scheme as well. Scheme
+  names compare case-insensitively and normalize to lowercase. Paths,
+  trailing slashes, queries, fragments, userinfo and wildcards are invalid
+  in grant strings. A scoped grant never allows the other scheme on the
+  same host and port. Valid legacy host-only grants retain their original
+  meaning. Grants are additive, so remove any matching legacy grant to
+  enforce a scheme restriction. Delegation requires an exact normalized
+  network grant: a scheme-scoped parent cannot delegate a legacy or
+  opposite-scheme grant, and a legacy grant alone cannot delegate a new
+  scheme-scoped grant.
+  The capability client checks the initial request and each redirect before
+  the transport can dispatch it.
 * IP literals compare in canonical form and match only a grant that names
   the same IP. A grant for `127.0.0.1` does not cover `localhost`, and a grant
   for `localhost` does not cover `127.0.0.1`. Ambiguous numeric hosts
@@ -95,7 +109,9 @@ capability denied: network: fetch host is not in the allow-list (requires networ
 
 On `-run-bc` the receipt records a denied `FETCH` / `HTTP_REQUEST` effect
 whose `grant` field is the grant that would have authorized it
-(`network:fetch=host:port`; never the path, query or userinfo). An allowed
+(`network:fetch=host:port` for legacy-only grants, or an exact
+`network:fetch=scheme://host:port` when a valid scoped grant is present;
+never the path, query or userinfo). An allowed
 fetch records the matched grant, and each followed redirect hop is recorded
 as its own effect with target summary `redirect`. An allowed effect under
 an explicit IP-literal or localhost grant also records

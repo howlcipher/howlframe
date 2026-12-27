@@ -19,7 +19,8 @@ import (
 
 type Lookup func(context.Context, string) ([]net.IPAddr, error)
 
-func Run(t *testing.T, client func(...string) *http.Client, lookup func(Lookup) func()) {
+func Run(t *testing.T, client func(...string) *http.Client, lookup func(Lookup) func(),
+	transport func(*http.Client) *http.Transport) {
 	grant := func(raw string) string { u, _ := url.Parse(raw); return "network:fetch=" + u.Host }
 	t.Run("RedirectToOptOut", func(t *testing.T) {
 		c := client("network:fetch=api.example.com", "network:fetch=10.0.0.5", "network:fetch=localhost", "network:fetch=127.0.0.1", "network:fetch=[fd00::5]")
@@ -94,8 +95,8 @@ func Run(t *testing.T, client func(...string) *http.Client, lookup func(Lookup) 
 		defer restore()
 		// localhost is the named opt-out; net/http ProxyFromEnvironment bypasses it.
 		// An explicit non-loopback literal defeats that bypass without real DNS.
-		c := client("network:fetch=192.0.2.1:80")
-		tr := c.Transport.(*http.Transport)
+		c := client("network:fetch=192.0.2.1:80", "network:fetch=192.0.2.1:443")
+		tr := transport(c)
 		original := tr.DialContext
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if strings.HasPrefix(addr, "192.0.2.1:") {
@@ -138,7 +139,7 @@ func Run(t *testing.T, client func(...string) *http.Client, lookup func(Lookup) 
 		src := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, dst.URL, 302) }))
 		defer src.Close()
 		c := client(grant(src.URL), grant(dst.URL))
-		c.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		transport(c).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 		resp, err := c.Get(src.URL)
 		if resp != nil {
 			resp.Body.Close()
@@ -278,7 +279,7 @@ func Run(t *testing.T, client func(...string) *http.Client, lookup func(Lookup) 
 				c := client("network:fetch=private.test:80")
 				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 				defer cancel()
-				conn, err := c.Transport.(*http.Transport).DialContext(ctx, "tcp", "private.test:80")
+				conn, err := transport(c).DialContext(ctx, "tcp", "private.test:80")
 				if conn != nil {
 					conn.Close()
 				}
@@ -302,7 +303,7 @@ func Run(t *testing.T, client func(...string) *http.Client, lookup func(Lookup) 
 				c := client("network:fetch=localhost:80")
 				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 				defer cancel()
-				conn, err := c.Transport.(*http.Transport).DialContext(ctx, "tcp", "localhost:80")
+				conn, err := transport(c).DialContext(ctx, "tcp", "localhost:80")
 				if conn != nil {
 					conn.Close()
 				}
@@ -334,7 +335,7 @@ func Run(t *testing.T, client func(...string) *http.Client, lookup func(Lookup) 
 	t.Run("MulticastDial", func(t *testing.T) {
 		for _, address := range []string{"224.0.0.1:80", "[ff02::1]:80"} {
 			c := client("network:fetch=" + address)
-			_, err := c.Transport.(*http.Transport).DialContext(context.Background(), "tcp", address)
+			_, err := transport(c).DialContext(context.Background(), "tcp", address)
 			if err == nil || !(strings.Contains(err.Error(), "network:") || strings.Contains(err.Error(), "capability denied")) {
 				t.Fatalf("multicast lacks policy denial: %v", err)
 			}

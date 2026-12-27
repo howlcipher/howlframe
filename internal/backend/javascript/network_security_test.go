@@ -55,6 +55,55 @@ func TestJSRedirectCap11(t *testing.T) {
  } finally {s.close();}
 `)
 }
+func TestJSSchemeGrantAuthority(t *testing.T) {
+	securityJS(t, `
+ for (const [grant,url,allowed] of [
+  ["https://example.invalid","https://example.invalid:443/",true],
+  ["https://example.invalid","https://example.invalid:8443/",false],
+  ["HTTP://EXAMPLE.INVALID","http://example.invalid:80/",true],
+  ["http://example.invalid:443","https://example.invalid:443/",false],
+  ["https://[0:0:0:0:0:0:0:1]:8443","https://[::1]:8443/",true],
+  ["https://[::ffff:127.0.0.1]:8443","https://127.0.0.1:8443/",true],
+  ["https://[::1]:","https://[::1]/",false],
+  ["https://[::1]extra","https://[::1]/",false],
+  ["https://[::1%25lo]","https://[::1]/",false],
+  ["https://127.1","https://127.0.0.1/",false],
+  ["https://example.123abc","https://example.123abc/",false],
+  ["https://example.invalid:443\u001f","https://example.invalid/",false],
+  ["https://_bad.invalid","https://_bad.invalid/",false],
+  ["https://é.invalid","https://xn--9ca.invalid/",false],
+  ["https://Kube.invalid","https://kube.invalid/",false],
+  ["https://example..invalid","https://example..invalid/",false],
+  ["https://example.invalid:0","https://example.invalid:0/",false],
+  ["example.invalid","https://example.invalid:443/",true],
+  ["example.invalid","http://example.invalid:80/",true],
+  ["example.invalid:8443","https://example.invalid:8443/",true],
+  ["example.invalid:8443","http://example.invalid:8443/",true]
+ ]) {
+  process.env.HOWLFRAME_ALLOW_CAPS="network:fetch="+grant;
+  assert.equal(howlFrameFetchAllowed(new URL(url)),allowed,grant+" "+url);
+ }
+`)
+}
+
+func TestJSSchemeGrantRechecksRedirect(t *testing.T) {
+	securityJS(t, jsServers+`
+ let seen=[];
+ const from="http://127.0.0.1:8443/";
+ const to="https://127.0.0.1:8443/next";
+ howlFrameFetchRequest=async u=>{seen.push(u.href); return u.href===from
+   ? {status:302,headers:{get:()=>to}}
+   : {status:200,headers:{get:()=>null},text:async()=>"ok"};};
+ process.env.HOWLFRAME_ALLOW_CAPS="network:fetch=http://127.0.0.1:8443";
+ await deny(()=>howlFrameFetch(from,"GET"));
+ assert.deepEqual(seen,[from]);
+ seen=[];
+ process.env.HOWLFRAME_ALLOW_CAPS="network:fetch=http://127.0.0.1:8443,network:fetch=https://127.0.0.1:8443";
+ assert.equal(await howlFrameFetch(from,"GET"),"ok");
+ assert.deepEqual(seen,[from,to]);
+`)
+}
+
 func TestJSNamePrivateDial(t *testing.T) {
 	securityJS(t, jsServers+`
  let hits=0;

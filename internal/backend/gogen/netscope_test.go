@@ -28,6 +28,10 @@ func TestGoFetchHostScope(t *testing.T) {
 	}))
 	defer target.Close()
 	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/to-other-scheme" {
+			http.Redirect(w, r, "https://"+strings.TrimPrefix(target.URL, "http://")+"/hop", http.StatusFound)
+			return
+		}
 		if r.URL.Path == "/to-meta" {
 			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
 			return
@@ -47,6 +51,11 @@ func TestGoFetchHostScope(t *testing.T) {
 		allowed          bool
 	}{
 		{"exact", target.URL + "/a", "network:fetch=" + tHost, true},
+		{"scheme scoped exact", target.URL + "/a", "network:fetch=" + target.URL, true},
+		{"scheme scoped opposite", target.URL + "/a", "network:fetch=https://" + tHost, false},
+		{"scheme scoped inverse", "https://" + tHost + "/a", "network:fetch=" + target.URL, false},
+		{"scheme scoped redirect", redirector.URL + "/x", "network:fetch=" + redirector.URL + ",network:fetch=" + target.URL, true},
+		{"scheme scoped redirect mismatch", redirector.URL + "/to-other-scheme", "network:fetch=" + redirector.URL + ",network:fetch=" + target.URL, false},
 		{"coarse network", target.URL + "/a", "network", false},
 		{"localhost name for ip grant", "http://localhost:" + port + "/a", "network:fetch=" + tHost, false},
 		{"short ipv4", "http://127.1:" + port + "/a", "network:fetch=" + tHost, false},

@@ -31,7 +31,31 @@ func TestSecurity(t *testing.T) {
   return &c
  },func(f nettest.Lookup)func(){
   old:=howlFrameFetchLookupIP;howlFrameFetchLookupIP=f;return func(){howlFrameFetchLookupIP=old}
- })
+ },func(c *http.Client)*http.Transport{return c.Transport.(*http.Transport)})
+}
+func TestSchemeScopeMatrix(t *testing.T) {
+ for _,tc:=range []struct{grant,target string; allowed bool}{
+  {"https://example.test","https://example.test:443/",true},
+  {"http://example.test","http://example.test:80/",true},
+  {"https://example.test:8443","http://example.test:8443/",false},
+  {"http://example.test:8443","https://example.test:8443/",false},
+  {"HTTPS://[0:0::1]:8443","https://[::1]:8443/",true},
+  {"https://[::1]:","https://[::1]/",false},
+  {"https://[::1]443","https://[::1]/",false},
+  {"https://example.test:0","https://example.test:0/",false},
+  {"https://example.test/","https://example.test/",false},
+  {"https://api.example.com","https://apİ.example.com/",false},
+  {"example.test:8443","https://example.test:8443/",true},
+ } {
+  u,err:=url.Parse(tc.target);if err!=nil{t.Fatal(err)}
+  raw:="network:fetch="+tc.grant
+  t.Setenv("HOWLFRAME_ALLOW_CAPS",raw)
+  coreGrant,parseErr:=capability.ParseGrant(raw);coreAllowed:=false
+  if parseErr==nil {_,err=capability.Grants{coreGrant}.AuthorizeFetch(u);coreAllowed=err==nil}
+  if got:=howlFrameFetchAllowed(u);got!=tc.allowed||coreAllowed!=tc.allowed {
+   t.Fatalf("%s -> %s: emitted=%v core=%v want=%v",raw,tc.target,got,coreAllowed,tc.allowed)
+  }
+ }
 }
 func TestCodeLoadingEnv(t *testing.T) {
  for _,name:=range nettest.EnvRefused {
